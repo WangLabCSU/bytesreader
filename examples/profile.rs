@@ -21,7 +21,7 @@ struct Lines {
 }
 
 impl Lines {
-    #[hotpath::measure(impl_type = "Lines")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "Lines"))]
     fn find_end(&mut self, src: &[u8]) -> Option<usize> {
         if let Some(offset) = memchr(b'\n', &src[self.scanned..]) {
             let end = self.scanned + offset + 1;
@@ -33,7 +33,7 @@ impl Lines {
         }
     }
 
-    #[hotpath::measure(impl_type = "Lines")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "Lines"))]
     fn next_end<R: Read>(&mut self, reader: &mut BytesReader<R>) -> io::Result<Option<usize>> {
         loop {
             if let Some(end) = self.find_end(reader.buffer()) {
@@ -53,7 +53,7 @@ impl Lines {
     }
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn copy_frame(frame: &[u8]) -> Vec<u8> {
     frame.to_vec()
 }
@@ -94,13 +94,13 @@ fn process_file<R: Read, const MODE: usize, const VERIFY: bool>(
 }
 
 // The outer span includes decoding, consuming Items, and dropping them.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn read_file<const MODE: usize>(file: &mut File, capacity: usize) -> io::Result<(usize, usize)> {
     // The stable wrapper measures actual file reads. It does not implement
     // native read_buf, so the nightly path keeps File's own implementation.
-    #[cfg(not(feature = "nightly"))]
+    #[cfg(all(feature = "hotpath", not(feature = "nightly")))]
     let source = hotpath::io!(file, label = "input-file");
-    #[cfg(feature = "nightly")]
+    #[cfg(any(not(feature = "hotpath"), feature = "nightly"))]
     let source = file;
     process_file::<_, MODE, false>(source, capacity)
 }
@@ -177,6 +177,7 @@ fn profile<const MODE: usize>(payload: usize, capacity: usize, passes: usize) ->
     }
 
     // Start the reporting session after data generation and content verification.
+    #[cfg(feature = "hotpath")]
     let _guard = hotpath::HotpathGuardBuilder::new("profile")
         .functions_limit(0)
         .build();

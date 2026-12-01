@@ -108,7 +108,7 @@ impl BytesBuf {
     ///
     /// Panics if the requested capacity exceeds `isize::MAX` bytes.
     #[inline]
-    #[hotpath::measure(impl_type = "BytesBuf")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     pub fn with_capacity(capacity: usize) -> Self {
         let buf = BytesMut::with_capacity(capacity);
         Self {
@@ -259,7 +259,7 @@ impl BytesBuf {
     /// Panics if the range is invalid or you ask to consume more bytes than remain.
     /// No bytes are consumed in either case.
     #[inline(always)]
-    #[hotpath::measure(impl_type = "BytesBuf")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     pub fn take_bytes(
         &mut self,
         range: impl RangeBounds<usize>,
@@ -317,7 +317,7 @@ impl BytesBuf {
     // Inline so constant frame bounds can eliminate unused range-handling
     // branches.
     #[inline(always)]
-    #[hotpath::measure(impl_type = "BytesBuf")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     fn split_bytes(&mut self, range: impl RangeBounds<usize>, addition: usize) -> BytesMut {
         let len = self.remaining();
         let end = match range.end_bound() {
@@ -386,7 +386,7 @@ impl BytesBuf {
     /// Panics if the range is invalid or you ask to consume more bytes than remain.
     /// No bytes are consumed in either case.
     #[inline(always)]
-    #[hotpath::measure(impl_type = "BytesBuf")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     pub fn take_view(&mut self, range: impl RangeBounds<usize>, consume: Option<usize>) -> &[u8] {
         // Dispatch before range handling. Combining the two paths regressed some
         // small-Item file benchmarks with explicit consumption. Keep the private
@@ -761,7 +761,7 @@ impl BytesBuf {
     /// destination can hold.
     // Inline to optimize buffer access with the concrete Read implementation.
     #[inline(always)]
-    #[hotpath::measure(impl_type = "BytesBuf")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     pub fn read_from<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
         // Always supply space: an empty destination could return zero without
         // reaching EOF. Reclamation or growth may change all the bounds below.
@@ -866,7 +866,7 @@ impl BytesBuf {
     // Prepare append space for one read, growing for long frames or recovering
     // space for another batch. read_from exposes the resulting tail to Read.
     #[inline]
-    #[hotpath::measure(impl_type = "BytesBuf")]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     fn make_room(&mut self) {
         if self.is_empty() {
             // All input was consumed; resetting the counts recovers that space

@@ -13,21 +13,16 @@ exclude = ["/AGENTS.md", "/.github/", "/.gitignore", "/rust-toolchain.toml"]
 
 [features]
 nightly = []
-hotpath = ["hotpath/hotpath"]
+hotpath = ["dep:hotpath", "hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 
 [dependencies]
 bytes = "1.12.*"
-hotpath = "0.30.*"
+hotpath = { version = "0.30.*", optional = true }
 
 [dev-dependencies]
 leftover = "0.0.2"
 memchr = "2.8"
-
-[profile.release]
-lto = true
-codegen-units = 1
-strip = "debuginfo"
 
 [profile.profiling]
 inherits = "release"

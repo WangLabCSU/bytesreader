@@ -50,3 +50,20 @@ cargo bench --bench methods
 
 Both benchmarks support the `nightly` feature. For example:
 `cargo +nightly bench --bench reading --features nightly`.
+
+## Profiling
+
+Enable the `hotpath` feature to measure functions in the library and the
+`profile` example:
+
+```sh
+cargo run --profile profiling --example profile --features hotpath -- owned 180 8192 3
+```
+
+The arguments select the record mode (`bytes`, `view`, or `owned`), payload
+size, initial buffer capacity, and number of passes. Use
+`--features hotpath-alloc` to include allocation tracking. Profiling adds
+measurement overhead, so use the benchmarks above for performance comparisons.
+
+Both profiling features are disabled by default. Without either feature,
+the example runs without instrumentation and `hotpath` is not compiled.

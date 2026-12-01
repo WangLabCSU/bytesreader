@@ -12,6 +12,10 @@ then borrow a slice or take ownership of it as a `BytesMut`.
 The crate works on stable Rust. The optional `nightly` feature uses
 `Read::read_buf` to fill the buffer and requires a nightly toolchain.
 
+The optional `hotpath` feature enables function profiling; `hotpath-alloc`
+also enables allocation tracking in the profiling example. See the
+[profiling instructions](benches/README.md#profiling).
+
 ## Performance
 
 For owned records smaller than roughly 1 KiB, `BufReader` with `to_vec()` was
