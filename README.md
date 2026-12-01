@@ -14,7 +14,7 @@ The crate works on stable Rust. The optional `nightly` feature uses
 
 The optional `hotpath` feature enables function profiling; `hotpath-alloc`
 also enables allocation tracking in the profiling example. See the
-[profiling instructions](benches/README.md#profiling).
+[profiling instructions](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md#profiling).
 
 ## Performance
 
@@ -161,13 +161,16 @@ i7-13700KF. Initial buffers were 8 KiB for payloads through 1500 B and 1 MiB
 for larger payloads. Each record included a newline, and owned results were
 dropped before reading the next record. Keeping results longer may change
 performance. Each size was measured in three runs of 13 rounds, with four
-passes per round. To run the per-size comparison on your machine:
+passes per round. These are historical results: the benchmark lineup and
+Cargo build settings have since changed. The command below runs the current
+per-size comparison, rather than reproducing the original configuration:
 
 ```sh
 cargo +nightly bench --bench reading --features nightly -- --summary=no
 ```
 
-See [benchmarks](benches/README.md) for the other options.
+See [benchmarks](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md)
+for the other options.
 
 ## Reading example
 

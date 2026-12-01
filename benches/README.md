@@ -65,5 +65,8 @@ size, initial buffer capacity, and number of passes. Use
 `--features hotpath-alloc` to include allocation tracking. Profiling adds
 measurement overhead, so use the benchmarks above for performance comparisons.
 
+The buffer must hold at least two complete records, including their newline
+bytes, and the number of passes must be positive.
+
 Both profiling features are disabled by default. Without either feature,
 the example runs without instrumentation and `hotpath` is not compiled.

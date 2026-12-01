@@ -389,7 +389,7 @@ impl BytesBuf {
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     pub fn take_view(&mut self, range: impl RangeBounds<usize>, consume: Option<usize>) -> &[u8] {
         // Dispatch before range handling. Combining the two paths regressed some
-        // small-Item file benchmarks with explicit consumption. Keep the private
+        // small-record file benchmarks with explicit consumption. Keep the private
         // extraction paths separate so each can optimize with its caller.
         match consume {
             Some(consume) => self.take_view_with_consume(range, consume),
@@ -755,8 +755,8 @@ impl BytesBuf {
     ///
     /// # Panics
     ///
-    /// Panics if the reader panics, or `read` reports more bytes than the
-    /// destination can hold.
+    /// Panics if the required capacity exceeds `isize::MAX` bytes, the reader
+    /// panics, or `read` reports more bytes than the destination can hold.
     // Inline to optimize buffer access with the concrete Read implementation.
     #[inline(always)]
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
@@ -928,7 +928,9 @@ impl BytesBuf {
             // SAFETY: buffer_size tracks at least the current capacity, and
             // BytesMut's length is at most isize::MAX. Both bounds used to
             // form cap are therefore >= buf.len(), preventing underflow.
-            cap - self.buf.len()
+            // A full maximum-sized buffer must fail reservation instead of
+            // supplying an empty destination that could be mistaken for EOF.
+            (cap - self.buf.len()).max(1)
         } else {
             min_spare
         };
@@ -1068,7 +1070,7 @@ impl BytesBuf {
         // SAFETY: reserve guarantees filled + cnt <= capacity. extend is a
         // valid &[u8] containing cnt readable bytes. It cannot borrow this
         // view while this method holds &mut self. If it comes from a previously
-        // split Item sharing the allocation, that Item's region is excluded
+        // split BytesMut sharing the allocation, that region is excluded
         // from this view's capacity. In both cases it is disjoint from the
         // destination filled..filled+cnt.
         // set_len(0) changes only metadata; it does not erase the old bytes.

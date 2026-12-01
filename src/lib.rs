@@ -284,6 +284,7 @@ impl<R: ?Sized + Seek> BytesReader<R> {
     ///
     /// ```
     /// use std::io::{self, Cursor, Read, Seek};
+    ///
     /// use bytesreader::BytesReader;
     ///
     /// let mut reader = BytesReader::with_capacity(8, Cursor::new(b"abcdefgh"));
@@ -348,9 +349,8 @@ impl<R: ?Sized + Read> BufRead for BytesReader<R> {
 impl<R: ?Sized + Read> Read for BytesReader<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // If we don't have any remaining data and we're doing a massive read
-        // (larger than our internal buffer), bypass our internal buffer
-        // entirely.
+        // Bypass an empty buffer when the destination can hold at least its
+        // current capacity, avoiding an intermediate copy.
         if self.buf.is_empty() && buf.len() >= self.capacity() {
             self.buf.clear();
             return self.inner.read(buf);
@@ -480,9 +480,8 @@ impl<R: ?Sized + Read> Read for BytesReader<R> {
     #[cfg(feature = "nightly")]
     #[inline]
     fn read_buf(&mut self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
-        // If we don't have any remaining data and we're doing a massive read
-        // (larger than our internal buffer), bypass our internal buffer
-        // entirely.
+        // Bypass an empty buffer when the destination can hold at least its
+        // current capacity, avoiding an intermediate copy.
         if self.buf.is_empty() && cursor.capacity() >= self.capacity() {
             self.buf.clear();
             return self.inner.read_buf(cursor);
