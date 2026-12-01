@@ -718,24 +718,22 @@ impl BytesBuf {
     /// Fills newly initialized bytes with `val`, leaving already initialized
     /// bytes unchanged. Does not allocate or append data.
     ///
-    /// # Panics
-    ///
-    /// Panics if there is not enough space for the request.
+    /// The caller must ensure `len <= self.spare()`.
     #[cfg(any(test, not(feature = "nightly")))]
     #[inline]
     fn try_init(&mut self, val: u8, len: usize) {
-        assert!(len <= self.spare(), "insufficient append space");
-        // SAFETY: consumed + remaining <= buf.len(), and the check bounds the
-        // final sum by capacity. Neither addition can overflow.
+        debug_assert!(len <= self.spare(), "insufficient append space");
+        // SAFETY: consumed + remaining <= buf.len(), and the caller's bound on
+        // len keeps the final sum within capacity. Neither addition can overflow.
         let end = self.filled() + len;
         if end > self.buf.len() {
             // SAFETY: this branch establishes end > buf.len().
             let additional = end - self.buf.len();
             let spare = self.buf.spare_capacity_mut();
 
-            // SAFETY: the check places end within capacity. Filling exactly
-            // additional bytes extends the initialized prefix through end
-            // without holes or overwriting existing initialized bytes.
+            // SAFETY: the caller's bound on len keeps end within capacity.
+            // Filling exactly additional bytes extends the initialized prefix
+            // through end without holes or overwriting initialized bytes.
             unsafe {
                 ptr::write_bytes(spare.as_mut_ptr(), val, additional);
                 self.buf.set_len(end);
@@ -2377,7 +2375,7 @@ mod test {
     }
 
     #[test]
-    fn try_init_only_fills_missing_space_and_rejects_excess() {
+    fn try_init_only_fills_missing_space() {
         let mut buffer = BytesBuf::with_capacity(16);
         buffer.extend_from_slice(b"abcdef");
         buffer.consume(2);
@@ -2390,6 +2388,7 @@ mod test {
             buffer.try_init(value, len);
             assert_eq!(&buffer.buf[6..], tail);
         }
+        #[cfg(debug_assertions)]
         for len in [11, usize::MAX] {
             assert!(catch_unwind(AssertUnwindSafe(|| buffer.try_init(0, len))).is_err());
             assert_eq!(&buffer.buf[6..], &[0xa5, 0xa5, 0xa5, 0, 0]);

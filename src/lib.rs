@@ -36,7 +36,7 @@ const DEFAULT_BUF_SIZE: usize = cfg_select! {
 /// Call [`read_more`](Self::read_more) when you need more input without
 /// consuming the data already in the buffer. It grows the buffer if needed,
 /// which may allocate or copy data. Capacity is not a memory limit.
-/// [`fill_buf`](BufRead::fill_buf) reads only when the buffer is empty.
+/// [`fill_buf`](Self::fill_buf) reads only when the buffer is empty.
 ///
 /// To work with data in the buffer, use [`take_view`](Self::take_view) to
 /// borrow a slice or [`take_bytes`](Self::take_bytes) to take an owned
@@ -56,7 +56,7 @@ const DEFAULT_BUF_SIZE: usize = cfg_select! {
 /// # Examples
 ///
 /// ```
-/// use std::io::{self, BufRead};
+/// use std::io;
 ///
 /// use bytesreader::BytesReader;
 ///
@@ -91,7 +91,8 @@ impl<R: Read> BytesReader<R> {
     /// # Examples
     ///
     /// ```
-    /// use std::io::{self, BufRead};
+    /// use std::io;
+    ///
     /// use bytesreader::BytesReader;
     ///
     /// let mut reader = BytesReader::try_new_with(|| Ok(&b"hello"[..]))?;
@@ -154,7 +155,7 @@ impl<R: ?Sized> BytesReader<R> {
 
     /// Returns the data remaining in the buffer.
     ///
-    /// Unlike [`fill_buf`](BufRead::fill_buf), this does not attempt to fill an
+    /// Unlike [`fill_buf`](Self::fill_buf), this does not attempt to fill an
     /// empty buffer.
     #[inline]
     pub fn buffer(&self) -> &[u8] {
@@ -197,7 +198,6 @@ impl<R: ?Sized> BytesReader<R> {
     /// No bytes are consumed in either case.
     ///
     /// ```compile_fail
-    /// use std::io::BufRead;
     /// use bytesreader::BytesReader;
     /// let mut reader = BytesReader::new(&b"ab"[..]);
     /// reader.fill_buf().unwrap();
@@ -238,6 +238,21 @@ impl<R: ?Sized> BytesReader<R> {
 }
 
 impl<R: ?Sized + Read> BytesReader<R> {
+    /// Returns a slice of the buffer, filling it with one read if it is empty.
+    ///
+    /// An empty slice indicates that the source returned zero bytes. A later
+    /// call can read again. When reading, the allocation costs, errors, and
+    /// panics described in [`read_more`](Self::read_more) apply.
+    #[inline]
+    pub fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        // Keep returning the same data until it has all been consumed.
+        // read_more reuses consumed space before asking the source for input.
+        if self.buf.is_empty() {
+            self.read_more()?;
+        }
+        Ok(self.buffer())
+    }
+
     /// Reads more input into the buffer, keeping the data already there.
     ///
     /// Reads from the source once and returns the number of bytes added.
@@ -317,18 +332,10 @@ impl<R: ?Sized + Seek> BytesReader<R> {
 }
 
 impl<R: ?Sized + Read> BufRead for BytesReader<R> {
-    /// Returns a slice of the buffer, filling it with one read if it is empty.
-    ///
-    /// An empty slice indicates that the source returned zero bytes. A later
-    /// call can read again. See [`read_more`](Self::read_more) for errors.
+    /// See [`BytesReader::fill_buf`].
     #[inline]
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        // Keep returning the same data until it has all been consumed.
-        // read_more reuses consumed space before asking the source for input.
-        if self.buf.is_empty() {
-            self.read_more()?;
-        }
-        Ok(self.buffer())
+        BytesReader::fill_buf(self)
     }
 
     /// Consumes up to `amount` bytes from the buffer without reading.
@@ -773,12 +780,13 @@ mod test {
             reader.get_ref().destination
         );
         assert_eq!(reader.take_view(..2, None), b"ab");
-        assert_eq!(reader.fill_buf().unwrap(), b"cdefgh");
+        assert_eq!(BufRead::fill_buf(&mut reader).unwrap(), b"cdefgh");
         assert_eq!(&reader.take_bytes(..2, None)[..], b"cd");
         assert_eq!(reader.get_ref().calls, 1);
         reader.consume(4);
         assert!(!reader.has_remaining());
         assert_eq!(reader.get_ref().calls, 1);
+        assert_eq!(BufRead::fill_buf(&mut reader).unwrap(), b"ijk");
         assert_eq!(reader.fill_buf().unwrap(), b"ijk");
         assert!(reader.has_remaining());
         assert_eq!(reader.get_ref().calls, 2);
