@@ -60,8 +60,8 @@ pub use self::buffer::Buffer;
 // |             buf.len()            |
 // |                  buf.capacity()                   |
 //
-// consumed counts bytes already consumed; remaining counts the bytes returned
-// by buffer(). spare_len is initialized space after those bytes, and
+// consumed marks the start of remaining data; filled marks its end.
+// remaining() is their difference. spare_len is initialized space after it, and
 // spare_capacity is the remaining uninitialized capacity. The last two
 // regions together form spare().
 //
@@ -69,7 +69,7 @@ pub use self::buffer::Buffer;
 // reallocation it can retain a prefix offset, so capacity() need not describe
 // the whole allocation.
 //
-// Between operations, consumed + remaining <= buf.len() <= buf.capacity().
+// Between operations, consumed <= filled <= buf.len() <= buf.capacity().
 // buf.len() includes the initialized portion of spare space. Raw appends
 // temporarily lower it to borrow capacity as MaybeUninit<u8>, then restore it
 // once all bytes up to the new length are initialized.
@@ -85,7 +85,8 @@ pub struct BytesBuf {
     // Holds consumed and remaining bytes, plus initialized spare space.
     buf: BytesMut,
     consumed: usize,
-    remaining: usize,
+    // End of input, excluding initialized append space.
+    filled: usize,
     // Refill size retained across splitting; updated when storage is acquired
     // or grows.
     buffer_size: usize,
@@ -122,7 +123,7 @@ impl BytesBuf {
             buffer_size: buf.capacity(),
             buf,
             consumed: 0,
-            remaining: 0,
+            filled: 0,
         }
     }
 
@@ -149,7 +150,7 @@ impl BytesBuf {
             buffer_size: buf.capacity(),
             buf,
             consumed: 0,
-            remaining: 0,
+            filled: 0,
         })
     }
 
@@ -172,7 +173,7 @@ impl BytesBuf {
     /// Returns `true` if no bytes remain to be read.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.remaining == 0
+        self.consumed == self.filled
     }
 
     /// Returns the number of consumed bytes still held in the buffer.
@@ -186,7 +187,7 @@ impl BytesBuf {
     /// Returns the number of bytes available to read or take from the buffer.
     #[inline]
     pub fn remaining(&self) -> usize {
-        self.remaining
+        self.filled - self.consumed
     }
 
     /// Returns the number of data bytes in the buffer, including consumed bytes.
@@ -195,8 +196,7 @@ impl BytesBuf {
     /// at six and [`remaining`](Self::remaining) at four.
     #[inline]
     pub fn filled(&self) -> usize {
-        // SAFETY: both regions fit within buf.len(), so their sum cannot overflow.
-        self.consumed + self.remaining
+        self.filled
     }
 
     /// Returns how many more bytes can be appended without making room first.
@@ -205,9 +205,8 @@ impl BytesBuf {
     /// [`reserve`](Self::reserve) to request more.
     #[inline]
     pub fn spare(&self) -> usize {
-        // SAFETY: consumed + remaining <= buf.len() <= capacity, so neither
-        // subtraction can underflow.
-        self.buf.capacity() - self.consumed - self.remaining
+        // SAFETY: filled <= buf.len() <= capacity prevents underflow.
+        self.buf.capacity() - self.filled
     }
 
     /// Removes all bytes from the buffer, keeping its capacity for reuse.
@@ -228,7 +227,7 @@ impl BytesBuf {
     #[inline]
     pub fn clear(&mut self) {
         self.consumed = 0;
-        self.remaining = 0;
+        self.filled = 0;
     }
 
     /// Returns a slice of the remaining data.
@@ -352,10 +351,10 @@ impl BytesBuf {
         // buf.len() bound both offsets by the initialized length.
         let skip = self.consumed + start;
         let mut bytes = self.buf.split_to(self.consumed + end);
-        // SAFETY: end + addition <= remaining prevents subtraction underflow.
-        // split_to removes old consumed + end bytes; the new counts sum to
-        // old remaining - end, within the remaining initialized length.
-        self.remaining -= end + addition;
+        // SAFETY: consumed + end <= filled bounds the removed prefix.
+        // addition <= remaining - end keeps the new consumed position within
+        // the data left after splitting.
+        self.filled -= self.consumed + end;
         self.consumed = addition;
         if skip != 0 {
             // The checked range puts skip within bytes. split_to has already
@@ -420,15 +419,14 @@ impl BytesBuf {
         };
         assert!(start <= end && end <= len, "view range out of bounds");
         assert!(consume <= len, "cannot consume more bytes than remain");
-        // SAFETY: start and consume are at most remaining. Adding either to
-        // consumed is bounded by buf.len(); subtracting consume cannot
-        // underflow. The updates preserve consumed + remaining.
+        // SAFETY: start and consume are at most filled - consumed, so both
+        // offsets stay within filled and the initialized buffer.
         let offset = self.consumed + start;
         self.consumed += consume;
-        self.remaining -= consume;
+
         // SAFETY: the checked range lies within the previously remaining data.
         // start <= end makes end - start valid, and offset + (end - start)
-        // is at most buf.len(). Consuming changes only the counts, so those
+        // is at most buf.len(). Consuming changes only the position, so those
         // initialized bytes remain in place. BytesMut provides a non-null,
         // byte-aligned pointer, including for an empty slice. The returned
         // borrow prevents further mutation.
@@ -449,15 +447,14 @@ impl BytesBuf {
             Bound::Unbounded => 0,
         };
         assert!(start <= end && end <= len, "view range out of bounds");
-        // SAFETY: start <= end <= remaining bounds consumed + start and
-        // consumed + end by buf.len(), so neither addition can overflow.
-        // Subtracting end cannot underflow; the sum of the counts is unchanged.
+        // SAFETY: start <= end <= filled - consumed keeps both offsets
+        // within filled and preserves consumed <= filled.
         let offset = self.consumed + start;
         self.consumed += end;
-        self.remaining -= end;
+
         // SAFETY: the checked range lies within the previously remaining data.
         // start <= end makes end - start valid, and offset + (end - start)
-        // is at most buf.len(). Consuming changes only the counts, so those
+        // is at most buf.len(). Consuming changes only the position, so those
         // initialized bytes remain in place. BytesMut provides a non-null,
         // byte-aligned pointer, including for an empty slice. The returned
         // borrow prevents further mutation.
@@ -487,13 +484,12 @@ impl BytesBuf {
     pub fn consume(&mut self, amt: usize) {
         if amt > 0 {
             assert!(
-                amt <= self.remaining,
+                amt <= self.remaining(),
                 "cannot consume more bytes than remain"
             );
-            // SAFETY: amt <= remaining bounds consumed + amt by buf.len() and
-            // prevents subtraction underflow. The sum of the counts is unchanged.
+            // SAFETY: amt <= filled - consumed keeps the new position
+            // within the initialized input.
             self.consumed += amt;
-            self.remaining -= amt;
         }
     }
 
@@ -526,10 +522,9 @@ impl BytesBuf {
     pub fn consume_with(&mut self, amt: usize, visitor: impl FnOnce(&[u8])) -> bool {
         if let Some(claimed) = self.buffer().get(..amt) {
             visitor(claimed);
-            // SAFETY: get succeeded, so amt <= remaining. Adding amt to consumed
-            // and subtracting it from remaining preserves their sum <= buf.len().
+            // SAFETY: get succeeded, so amt <= filled - consumed. Advancing
+            // by amt preserves consumed <= filled.
             self.consumed += amt;
-            self.remaining -= amt;
             true
         } else {
             false
@@ -561,11 +556,9 @@ impl BytesBuf {
     #[inline]
     pub fn unconsume(&mut self, amt: usize) {
         assert!(amt <= self.consumed, "cannot restore discarded input");
-        // SAFETY: amt <= consumed prevents subtraction underflow. Adding amt
-        // to remaining keeps consumed + remaining unchanged and <= buf.len(),
-        // so only initialized bytes already owned by this view are restored.
+        // SAFETY: amt <= consumed prevents underflow. The restored prefix
+        // lies before filled and remains initialized within this view.
         self.consumed -= amt;
-        self.remaining += amt;
     }
 
     /// Reclaims the space occupied by consumed bytes.
@@ -590,12 +583,12 @@ impl BytesBuf {
     #[inline]
     pub fn compact(&mut self) {
         if self.consumed != 0 {
-            // SAFETY: consumed + remaining <= buf.len() bounds the source end
-            // without overflow; the destination ends at remaining <= buf.len().
+            // SAFETY: consumed <= filled <= buf.len() bounds the source.
+            // Its length, filled - consumed, also fits at the destination.
             // Source and destination overlap when less than half the data
             // has been consumed. copy_within supports that overlap.
-            self.buf
-                .copy_within(self.consumed..(self.consumed + self.remaining), 0);
+            self.buf.copy_within(self.consumed..self.filled, 0);
+            self.filled -= self.consumed;
             self.consumed = 0;
         }
     }
@@ -676,7 +669,7 @@ impl BytesBuf {
         // bytes than have been consumed. This prevents repeated small appends
         // from copying the same large remainder on every reservation.
         // SAFETY: spare + consumed == capacity - remaining <= capacity.
-        if additional <= self.spare() + self.consumed && self.consumed >= self.remaining {
+        if additional <= self.spare() + self.consumed && self.consumed >= self.remaining() {
             if self.is_empty() {
                 self.clear();
             } else {
@@ -691,6 +684,7 @@ impl BytesBuf {
         // allocate=false path does not guarantee zero allocator calls.
         if self.consumed != 0 {
             self.buf.advance(self.consumed);
+            self.filled -= self.consumed;
             self.consumed = 0;
         }
 
@@ -704,7 +698,7 @@ impl BytesBuf {
         // SAFETY: advancing past consumed bytes leaves the initialized remaining
         // bytes at the start of buf. remaining <= buf.len() <= buf.capacity(),
         // so this only shortens the length and exposes no new bytes.
-        unsafe { self.buf.set_len(self.remaining) };
+        unsafe { self.buf.set_len(self.remaining()) };
         if allocate {
             self.buf.reserve(additional);
             self.buffer_size = self.buffer_size.max(self.capacity());
@@ -773,9 +767,9 @@ impl BytesBuf {
             nread <= available,
             "Read returned {nread} bytes for a buffer of {available} bytes"
         );
-        // SAFETY: nread <= buf.len() - (consumed + remaining), so the updated
-        // count cannot overflow and consumed + remaining remains <= buf.len().
-        self.remaining += nread;
+        // SAFETY: nread <= buf.len() - filled keeps the new data end within
+        // initialized storage without overflowing.
+        self.filled += nread;
         Ok(nread)
     }
 
@@ -858,9 +852,9 @@ impl BytesBuf {
         result?;
         // Initialization alone does not make bytes input. Commit only the
         // bytes reported by a successful read, including zero at EOF.
-        // SAFETY: filled + nread <= len, so remaining + nread cannot overflow
-        // and the updated consumed + remaining stays within buf.len().
-        self.remaining += nread;
+        // SAFETY: filled + nread <= len bounds the new data end by buf.len()
+        // without overflowing.
+        self.filled += nread;
         Ok(nread)
     }
 
@@ -907,9 +901,9 @@ impl BytesBuf {
             other.advance(offset);
         }
 
-        // SAFETY: at <= remaining prevents underflow. After splitting at end,
-        // remaining - at is within the remaining initialized length.
-        self.remaining -= at;
+        // SAFETY: end <= filled prevents underflow. Removing the same prefix
+        // from filled and buf keeps the data end within initialized storage.
+        self.filled -= end;
         self.consumed = 0;
 
         other
@@ -952,8 +946,8 @@ impl BytesBuf {
         // initialized bytes after split.
         let split = self.consumed + at;
         let mut other = self.buf.split_off(split);
-        other.truncate(self.remaining - at);
-        self.remaining = at;
+        other.truncate(self.remaining() - at);
+        self.filled = split;
         other
     }
 
@@ -1006,7 +1000,7 @@ impl BytesBuf {
             ptr::copy_nonoverlapping(extend.as_ptr(), dst.add(filled), cnt);
             self.buf.set_len(len.max(filled + cnt));
         }
-        self.remaining += cnt;
+        self.filled += cnt;
     }
 
     /// Copies the bytes in `range` and appends them to the end of the buffer.
@@ -1070,7 +1064,7 @@ impl BytesBuf {
             ptr::copy_nonoverlapping(ptr.add(src_start), ptr.add(dst_start), cnt);
             self.buf.set_len(len.max(dst_start + cnt));
         }
-        self.remaining += cnt;
+        self.filled += cnt;
     }
 }
 
@@ -1081,15 +1075,14 @@ impl Buf for BytesBuf {
             cnt <= self.remaining(),
             "cannot advance more bytes than remain"
         );
-        // SAFETY: cnt <= remaining bounds consumed + cnt by buf.len() and
-        // prevents subtraction underflow. The sum of the counts is unchanged.
+        // SAFETY: cnt <= filled - consumed keeps the new position within
+        // the initialized input.
         self.consumed += cnt;
-        self.remaining -= cnt;
     }
 
     #[inline]
     fn remaining(&self) -> usize {
-        self.remaining
+        self.filled - self.consumed
     }
 
     #[inline]
@@ -1364,7 +1357,7 @@ mod test {
             let address = buffer.buffer().as_ptr();
             let state = (
                 buffer.consumed,
-                (buffer.consumed + buffer.remaining),
+                buffer.filled,
                 buffer.buf.len(),
                 buffer.capacity(),
             );
@@ -1390,7 +1383,7 @@ mod test {
                 assert_eq!(
                     (
                         buffer.consumed,
-                        buffer.consumed + buffer.remaining,
+                        buffer.filled,
                         buffer.buf.len(),
                         buffer.capacity(),
                     ),
@@ -1443,7 +1436,7 @@ mod test {
         let before = (
             buffer.buffer().as_ptr(),
             buffer.consumed,
-            (buffer.consumed + buffer.remaining),
+            buffer.filled,
             buffer.buf.len(),
             buffer.capacity(),
         );
@@ -1456,7 +1449,7 @@ mod test {
             (
                 buffer.buffer().as_ptr(),
                 buffer.consumed,
-                (buffer.consumed + buffer.remaining),
+                buffer.filled,
                 buffer.buf.len(),
                 buffer.capacity(),
             ),
@@ -1518,7 +1511,7 @@ mod test {
         assert!(buffer.spare() >= 16);
         buffer.try_init(0, 6);
         assert_eq!(buffer.buf.len() - buffer.filled(), 6);
-        buffer.buf[buffer.consumed + buffer.remaining..].copy_from_slice(b"cdefgh");
+        buffer.buf[buffer.filled..].copy_from_slice(b"cdefgh");
         assert_eq!(buffer.buf.len() - buffer.filled(), 6);
         let spare = buffer.buf.spare_capacity_mut();
         // Safe callers may leave these bytes uninitialized. Neither
@@ -1527,7 +1520,7 @@ mod test {
         spare[0].write(b'i');
         spare[1].write(b'j');
         assert_eq!(buffer.buffer(), b"ab");
-        assert_eq!(&buffer.buf[buffer.consumed + buffer.remaining..], b"cdefgh");
+        assert_eq!(&buffer.buf[buffer.filled..], b"cdefgh");
         buffer.extend_from_slice(b"cdefghij");
         assert_eq!(buffer.buffer(), b"abcdefghij");
 
@@ -1566,7 +1559,7 @@ mod test {
                 // Read every initialized spare byte so Miri can check it,
                 // including when no input remains to inspect.
                 std::hint::black_box(
-                    buffer.buf[buffer.consumed + buffer.remaining..]
+                    buffer.buf[buffer.filled..]
                         .iter()
                         .map(|&b| u64::from(b))
                         .sum::<u64>(),
@@ -1586,7 +1579,7 @@ mod test {
             buffer.extend_from_slice(b"abcdef");
             let spare = buffer.spare();
             buffer.try_init(0, spare);
-            buffer.buf[buffer.consumed + buffer.remaining..].copy_from_slice(b"XY");
+            buffer.buf[buffer.filled..].copy_from_slice(b"XY");
             let owned = shared.then(|| buffer.split_to(1));
             buffer.consume(if shared { 1 } else { 2 });
 
@@ -1672,7 +1665,7 @@ mod test {
                 let address = buffer.buffer().as_ptr();
                 let state = (
                     buffer.consumed,
-                    (buffer.consumed + buffer.remaining),
+                    buffer.filled,
                     buffer.buf.len(),
                     buffer.capacity(),
                 );
@@ -1688,7 +1681,7 @@ mod test {
                         assert_eq!(
                             (
                                 buffer.consumed,
-                                (buffer.consumed + buffer.remaining),
+                                buffer.filled,
                                 buffer.buf.len(),
                                 buffer.capacity()
                             ),
@@ -1719,10 +1712,7 @@ mod test {
         assert_eq!(buffer.spare(), 9);
         assert_eq!(buffer.buf.len() - buffer.filled(), 0);
         buffer.try_init(0xa5, 9);
-        assert_eq!(
-            &buffer.buf[buffer.consumed + buffer.remaining..],
-            &[0xa5; 9]
-        );
+        assert_eq!(&buffer.buf[buffer.filled..], &[0xa5; 9]);
         buffer.extend_from_slice(b"gh");
         assert_eq!(buffer.buffer(), b"9abcdefgh");
     }
@@ -1795,7 +1785,7 @@ mod test {
             buffer.extend_from_slice(b"abcdef");
             let spare = buffer.spare();
             buffer.try_init(0, spare);
-            buffer.buf[buffer.consumed + buffer.remaining..].copy_from_slice(b"XY");
+            buffer.buf[buffer.filled..].copy_from_slice(b"XY");
             buffer.consume(3);
             buffer.reserve(additional);
             assert_eq!(buffer.buffer(), b"def");
@@ -1804,7 +1794,7 @@ mod test {
                 assert_eq!(buffer.consumed(), 0);
                 assert_eq!((buffer.consumed() + buffer.remaining()), 3);
                 assert_eq!(buffer.capacity(), 8);
-                assert_eq!(&buffer.buf[buffer.consumed + buffer.remaining..], b"defXY");
+                assert_eq!(&buffer.buf[buffer.filled..], b"defXY");
                 assert_eq!(buffer.buf.len() - buffer.filled(), 5);
             } else {
                 assert_eq!(buffer.consumed(), 0);
@@ -2168,8 +2158,8 @@ mod test {
                         expected.clear();
                     }
                 }
-                assert!(buffer.consumed <= (buffer.consumed + buffer.remaining));
-                assert!((buffer.consumed + buffer.remaining) <= buffer.buf.len());
+                assert!(buffer.consumed <= buffer.filled);
+                assert!(buffer.filled <= buffer.buf.len());
                 assert!(buffer.buf.len() <= buffer.capacity());
                 assert_eq!(buffer.remaining(), expected.len());
                 assert_eq!(buffer.buffer(), expected);
@@ -2640,7 +2630,7 @@ mod test {
             assert_eq!(buffer.capacity(), capacity);
             assert_eq!(buffer.buffer_size, capacity);
             buffer.extend_from_slice(&vec![b'y'; buffer.spare()]);
-            assert_eq!(buffer.remaining, capacity);
+            assert_eq!(buffer.remaining(), capacity);
             assert_eq!(buffer.spare(), 0);
 
             let expected = buffer.buffer().to_vec();
