@@ -60,8 +60,8 @@ impl<'a> Buffer<'a> {
 
     /// Returns the largest buffer capacity recorded so far, in bytes.
     ///
-    /// Unlike [`capacity`](Self::capacity), it does not decrease when bytes
-    /// are consumed or split off.
+    /// Splitting off bytes can reduce [`capacity`](Self::capacity) while
+    /// this value retains the earlier capacity.
     #[inline]
     pub fn buffer_size(&self) -> usize {
         self.inner.buffer_size
@@ -109,8 +109,8 @@ impl<'a> Buffer<'a> {
     /// Tries to make space for `additional` more bytes using existing storage.
     ///
     /// Returns `true` if at least `additional` bytes of append space are
-    /// available, or `false` if the space could not be reclaimed. Bytes held
-    /// by split results cannot be reclaimed until those results are dropped.
+    /// available, or `false` if the space could not be reclaimed. A split
+    /// result that still shares the allocation can prevent reclamation.
     ///
     /// Does nothing if enough space is already available. Otherwise, discards
     /// consumed bytes even on failure, and may copy data. Call

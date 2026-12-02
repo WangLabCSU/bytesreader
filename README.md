@@ -9,32 +9,22 @@
 larger than its input buffer. Keep data in the buffer while reading more,
 then borrow a slice or take ownership of it as a `BytesMut`.
 
-The crate works on stable Rust. The optional `nightly` feature uses
-`Read::read_buf` to fill the buffer.
-
-The optional `hotpath` feature enables function profiling; `hotpath-alloc`
-also enables allocation tracking in the profiling example. See the
-[profiling instructions](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md#profiling).
+Like [`std::io::BufReader`](https://doc.rust-lang.org/std/io/struct.BufReader.html),
+`BytesReader` implements `Read` and `BufRead`, and supports seeking when the
+source does. The crate works on stable Rust. The optional `nightly` feature
+uses `Read::read_buf` to fill the buffer.
 
 ## Reading example
 
-Use `take_view(range, consume)` to borrow part of the buffer, or `take_bytes`
-to take it as an owned `BytesMut`. Use `take_view(range, consume).to_vec()`
-to copy the selection into an owned `Vec<u8>`, which is often a better fit
-for small items.
+The `LineReader` below calls `read_more` until it finds a newline or reaches
+EOF. Given `b"abc\ntail"`, `take_view(..3, Some(4))` borrows `b"abc"` and
+consumes the newline, leaving `b"tail"` for the next call. Passing `None`
+would consume only the three selected bytes.
 
-For example, given `<abc>tail`, `take_view(1..4, Some(5))` returns `abc` and
-leaves `tail`. Pass `None` instead of `Some(n)` to consume through the end of
-the selected range.
-
-`BytesReader` also provides the stable methods of
-[`std::io::BufReader`](https://doc.rust-lang.org/std/io/struct.BufReader.html),
-including `Read` and `BufRead`.
-
-The `LineReader` below reads lines, calling `read_more` when a line spans
-reads. Its `read_view` method borrows a line, `read_owned` copies it into a
-`Vec<u8>`, and `read_bytes` returns a `BytesMut` that can outlive the reader.
-The newline is consumed but not returned, and the last line does not need one.
+`read_view` borrows the line, and `read_owned` copies it into a `Vec<u8>`.
+To keep the line without copying it, `read_bytes` passes the same range and
+consume count to `take_bytes` and returns an owned `BytesMut`. All three
+methods also return a final line that ends at EOF without a newline.
 
 ```rust
 use std::io::{self, Read};
@@ -93,39 +83,29 @@ impl<R: Read> LineReader<R> {
     }
 }
 
-let mut reader = LineReader::with_capacity(4, &b"alpha\nbeta\ngamma"[..]);
-let bytes = reader.read_bytes()?.unwrap();
-assert_eq!(reader.read_view()?, Some(&b"beta"[..]));
-let owned = reader.read_owned()?.unwrap();
-assert_eq!(reader.read_view()?, None);
-drop(reader);
-assert_eq!(&bytes[..], b"alpha");
-assert_eq!(owned, b"gamma");
-# for capacity in [0, 1, 2, 4, 8] {
-#     let mut reader = LineReader::with_capacity(capacity, &b"\n\n\nx\ny\nz"[..]);
-#     assert!(reader.read_bytes()?.unwrap().is_empty());
-#     assert_eq!(reader.read_view()?, Some(&b""[..]));
-#     assert_eq!(reader.read_owned()?, Some(Vec::new()));
-#     assert_eq!(&reader.read_bytes()?.unwrap()[..], b"x");
-#     assert_eq!(reader.read_view()?, Some(&b"y"[..]));
-#     assert_eq!(reader.read_owned()?, Some(b"z".to_vec()));
-#     assert_eq!(reader.read_bytes()?, None);
-#     assert_eq!(reader.read_view()?, None);
-#     assert_eq!(reader.read_owned()?, None);
-# }
-# Ok::<(), io::Error>(())
+fn main() -> io::Result<()> {
+    let mut reader = LineReader::with_capacity(4, &b"alpha\nbeta\ngamma"[..]);
+    let bytes = reader.read_bytes()?.unwrap();
+    assert_eq!(reader.read_view()?, Some(&b"beta"[..]));
+    let owned = reader.read_owned()?.unwrap();
+    assert_eq!(reader.read_view()?, None);
+    drop(reader);
+    assert_eq!(&bytes[..], b"alpha");
+    assert_eq!(owned, b"gamma");
+    Ok(())
+}
 ```
 
 ## Buffer management policies
 
-Use `with_policy(policy, inner)` to choose how the reader reuses consumed space
-and reserves storage, or `with_policy_and_capacity(policy, capacity, inner)` to
-also choose the initial capacity. `new`, `with_capacity`, and `try_new_with`
-use `DefaultPolicy`, which reuses consumed space and grows storage as needed.
-It can grow from an initial capacity of zero.
+`new`, `with_capacity`, and `try_new_with` use `DefaultPolicy`, which reuses
+consumed space and grows the buffer as needed, even from zero capacity.
+To choose another policy, use `with_policy(policy, inner)` or
+`with_policy_and_capacity(policy, capacity, inner)`.
 
-`MinSpare::new(n)` requests space for at least `n` additional bytes before each
-buffered read; zero requests one byte:
+For example, `MinSpare::new(4096)` leaves room for at least 4096 bytes
+before each read into the buffer. Passing zero to `MinSpare::new` requests
+one byte of space.
 
 ```rust
 use std::io::{self, BufRead};
@@ -133,182 +113,86 @@ use std::io::{self, BufRead};
 use bytesreader::BytesReader;
 use bytesreader::policy::MinSpare;
 
-let mut reader = BytesReader::with_policy_and_capacity(
-    MinSpare::new(4096),
-    0,
-    &b"hello"[..],
-);
-assert_eq!(reader.fill_buf()?, b"hello");
-assert!(reader.capacity() >= 4096);
-# Ok::<(), io::Error>(())
+fn main() -> io::Result<()> {
+    let mut reader = BytesReader::with_policy_and_capacity(MinSpare::new(4096), 0, &b"hello"[..]);
+    assert_eq!(reader.fill_buf()?, b"hello");
+    assert!(reader.capacity() >= 4096);
+    Ok(())
+}
 ```
 
-Implement `bytesreader::policy::BufferPolicy` for a custom strategy. Its
-`make_room` method receives a `Buffer` for inspecting space, reusing consumed
-space with `compact`, or requesting more with `reserve` or `try_reclaim`.
-Making room may allocate or copy data. Return `Ok(())` with at least one byte
-of append space available, or an error if the policy cannot make room.
+The reader calls the policy before reading into its buffer. `fill_buf` does
+this only when the buffer is empty. `read_more` can append input while data
+remains. Reads that bypass the buffer also bypass the policy.
 
-The policy runs before each read into the buffer. `fill_buf` reads only when
-the buffer is empty; `read_more` can append input while data remains. Reads
-that bypass buffering do not call the policy.
+For a custom policy, implement `bytesreader::policy::BufferPolicy`. Its
+`make_room` method receives a `Buffer`. Use `compact` to reuse consumed
+space, `try_reclaim` to recover existing storage, or `reserve` to allow
+growth. Making room may allocate or copy data.
 
-Policy errors are returned without reading from the source. If a policy
-succeeds without leaving space, the reader panics before reading. Changes
-made while preparing space are not rolled back on error.
+On success, leave at least one byte of append space. The reader panics if
+the policy returns `Ok(())` with no space available. If the policy returns
+an error, the reader propagates it before reading from the source. Changes
+the policy has already made still take effect.
 
 ## Performance
 
-For owned records smaller than roughly 1 KiB, `BufReader` with `to_vec()` was
-often faster in these tests. For larger records, `BytesReader::take_bytes`
-can be faster: when you consume the selected bytes, it can return them as a
-`BytesMut` without copying.
+`BytesReader` is useful for complex parsers that need to see a record as
+one slice even when it spans several reads. As input arrives, `read_more`
+appends it to the partial record. Once you find its end, you can borrow it
+with `take_view` or keep it with `take_bytes(..end, None)`. Taking ownership
+this way saves a full copy for a large record. For a small record, splitting
+off a `BytesMut` can itself allocate, and copying the bytes into a `Vec<u8>`
+with `take_view(..end, None).to_vec()` can be cheaper.
 
-The benchmarks below read newline-delimited records from cached files. For
-each selected payload size, the tables show the range of median times across
-three runs. An asterisk marks the lowest median of those three run medians;
-close results may be measurement noise. Borrowed and owned results are
-compared separately. The `BufReader` paths use `fill_buf`, slice the record,
-and call `consume`.
+For short, delimiter-separated records, you can often scan each chunk on
+its own. If you already have a `BufRead`, [`leftover`](https://github.com/WangLabCSU/leftover)
+can join the pieces when a record crosses a buffer boundary. In the 20–500 B
+mix below, borrowing lines through `LeftoverReader` took about as long as
+borrowing them directly from `BufReader`. Both were slightly faster than
+`BytesReader` on that input.
 
-When a record spans reads, the `BufReader` examples collect its parts in a
-temporary `Vec`. One copies the completed record and reuses the temporary
-buffer; the other returns it with `mem::take`. When a record fits in one
-read, both copy it into a `Vec`.
+### Reading variable-length lines
 
-Borrowing a slice:
+The [reading benchmark](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md#reading)
+compares borrowing a line, copying it into a `Vec<u8>`, and returning an
+owned `BytesMut`. The timings below include reading from a cached file,
+finding the newline, and returning the line with its newline. Each owned
+result is dropped before the next read.
 
-| Payload | `BytesReader::take_view` | `BufReader`: `fill_buf` + slice + `consume` |
-| ------: | -----------------------: | ------------------------------------------: |
-|   100 B |           10.98–11.34 ns |                            10.91–11.22 ns * |
-|   400 B |           31.95–32.58 ns |                            29.96–31.08 ns * |
-|   800 B |           58.24–59.02 ns |                            53.88–54.66 ns * |
-|  1000 B |           70.66–71.56 ns |                            67.11–68.19 ns * |
-|  1020 B |           71.77–72.18 ns |                            63.86–64.60 ns * |
-|  1040 B |           76.46–79.05 ns |                            70.71–72.96 ns * |
-|  1180 B |           88.02–89.16 ns |                            77.86–79.43 ns * |
-|  1500 B |         106.20–108.98 ns |                            96.67–99.80 ns * |
-|   4 KiB |       235.26–243.41 ns * |                            236.51–242.68 ns |
-| 100 KiB |           5.87–6.03 µs * |                                5.86–6.13 µs |
+All readers start with an 8 KiB buffer. Each input cycles through the record
+lengths in one column, including the newline. The first three mixes use 20 B
+steps. The oversized mix cycles through records just over 16 KiB, 64 KiB,
+100 KiB, 256 KiB, and 1 MiB. Cells show time per record as the range of
+median times across three runs.
 
-Owned records, grouped by payload so you can compare `take_bytes` and
-`to_vec()` directly:
+Measurements ran on an Intel Core i7-13700KF under WSL2 with
+Rust 1.101.0-nightly (`7189d39d9`) and the `nightly` feature. Each run used
+one CPU, with two warm-ups followed by 16 timed rounds of four passes each.
+Method order rotated each round. Both timings and the relative performance
+of the readers can vary across machines.
 
-| Payload | Method                                          |    Time per record |
-| ------: | ----------------------------------------------- | -----------------: |
-|   100 B | `BytesReader::take_bytes` → `BytesMut`          |     17.80–18.17 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   14.13–14.25 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     14.71–15.05 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     14.62–14.85 ns |
-|   400 B | `BytesReader::take_bytes` → `BytesMut`          |     37.67–39.46 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   35.04–36.02 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     36.67–37.49 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     36.12–37.38 ns |
-|   800 B | `BytesReader::take_bytes` → `BytesMut`          |     64.00–65.40 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   62.94–64.22 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     68.43–69.02 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     67.84–68.56 ns |
-|   820 B | `BytesReader::take_bytes` → `BytesMut`          |     66.19–69.51 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   64.41–66.82 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     70.70–73.09 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     69.64–73.20 ns |
-|   840 B | `BytesReader::take_bytes` → `BytesMut`          |     67.81–68.76 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   65.20–67.03 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     71.95–73.78 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     70.75–72.46 ns |
-|   860 B | `BytesReader::take_bytes` → `BytesMut`          |     68.68–69.26 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   67.92–68.47 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     74.53–75.10 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     71.70–73.66 ns |
-|   880 B | `BytesReader::take_bytes` → `BytesMut`          |     68.60–69.84 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   68.91–71.52 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     75.58–78.82 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     71.73–73.40 ns |
-|   900 B | `BytesReader::take_bytes` → `BytesMut`          |   69.73–71.65 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |     70.41–73.52 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     77.01–77.52 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     71.96–74.42 ns |
-|   920 B | `BytesReader::take_bytes` → `BytesMut`          |     71.94–74.81 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   71.41–73.04 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     78.01–78.91 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     77.08–78.54 ns |
-|   940 B | `BytesReader::take_bytes` → `BytesMut`          |     73.54–75.69 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   71.91–75.59 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     79.89–84.23 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     77.20–80.48 ns |
-|   960 B | `BytesReader::take_bytes` → `BytesMut`          |     74.89–75.36 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   72.34–74.67 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     80.05–81.80 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     79.68–79.93 ns |
-|   980 B | `BytesReader::take_bytes` → `BytesMut`          |     74.95–77.26 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   74.44–76.02 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     81.02–82.84 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     80.87–83.20 ns |
-|  1000 B | `BytesReader::take_bytes` → `BytesMut`          |   76.12–77.07 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |     76.27–78.60 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     81.74–84.23 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     79.19–81.74 ns |
-|  1020 B | `BytesReader::take_bytes` → `BytesMut`          |     76.84–77.70 ns |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   72.00–73.52 ns * |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     78.37–82.67 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |     79.77–82.21 ns |
-|  1040 B | `BytesReader::take_bytes` → `BytesMut`          |   81.23–86.96 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |    97.89–100.37 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |    94.63–100.50 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |    99.36–108.17 ns |
-|  1060 B | `BytesReader::take_bytes` → `BytesMut`          |   82.03–85.06 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |     88.55–91.93 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |     93.90–96.21 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |    97.19–103.57 ns |
-|  1080 B | `BytesReader::take_bytes` → `BytesMut`          |   84.77–85.59 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |     94.49–97.62 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |    99.62–103.31 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   101.51–103.45 ns |
-|  1100 B | `BytesReader::take_bytes` → `BytesMut`          |   84.48–86.56 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   100.78–106.92 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |    99.58–103.22 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   101.87–102.78 ns |
-|  1120 B | `BytesReader::take_bytes` → `BytesMut`          |   84.24–89.40 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |     95.43–97.90 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |    97.66–103.66 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   100.09–103.24 ns |
-|  1140 B | `BytesReader::take_bytes` → `BytesMut`          |   88.10–93.16 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |    99.13–101.29 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |   104.86–109.32 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   104.55–108.10 ns |
-|  1160 B | `BytesReader::take_bytes` → `BytesMut`          |   86.46–88.65 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |    99.21–105.48 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |   103.14–121.17 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   107.48–123.13 ns |
-|  1180 B | `BytesReader::take_bytes` → `BytesMut`          |   91.45–94.47 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   100.56–103.16 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |   106.32–107.18 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   112.71–113.55 ns |
-|  1500 B | `BytesReader::take_bytes` → `BytesMut`          | 112.59–114.08 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   122.79–124.84 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |   126.40–133.94 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   130.24–133.55 ns |
-|   4 KiB | `BytesReader::take_bytes` → `BytesMut`          | 236.69–254.65 ns * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |   267.99–270.24 ns |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |   269.62–285.83 ns |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |   268.18–272.11 ns |
-| 100 KiB | `BytesReader::take_bytes` → `BytesMut`          |     6.00–6.20 µs * |
-|         | `BufReader` + `to_vec` → `Vec<u8>`              |       7.55–7.66 µs |
-|         | `BufReader` + `mem::take` → `Vec<u8>`           |       7.22–8.18 µs |
-|         | `BytesReader::take_view` + `to_vec` → `Vec<u8>` |       7.61–7.71 µs |
+| Result     | Reader and operation                 | 20–500 B (ns) | 520–1,000 B (ns) | 1,020–1,500 B (ns) | Oversized (µs) |
+| ---------- | ------------------------------------ | ------------: | ---------------: | -----------------: | -------------: |
+| `&[u8]`    | `BytesReader::take_view`             |   22.84–23.34 |      58.07–59.10 |        94.84–96.34 |    27.60–33.55 |
+| `&[u8]`    | `BufReader` slice                    |   22.21–22.52 |      54.36–55.71 |        86.95–90.15 |    28.95–35.19 |
+| `&[u8]`    | `LeftoverReader` + `view.take_view`  |   22.37–22.68 |      55.28–55.53 |        87.14–90.91 |    30.15–35.52 |
+| `BytesMut` | `BytesReader::take_bytes`            |   34.35–35.41 |      68.47–69.23 |      103.40–106.77 |    28.23–34.71 |
+| `BytesMut` | `BufReader` + `BytesMut::from`       |   31.35–31.60 |      68.07–69.39 |      113.09–118.37 |    37.86–46.51 |
+| `Vec<u8>`  | `BytesReader::take_view` + `to_vec`  |   29.81–30.19 |      67.91–68.86 |      121.25–123.37 |    38.96–45.38 |
+| `Vec<u8>`  | `BufReader` + `to_vec`               |   29.37–29.69 |      64.89–67.97 |      112.32–113.49 |    37.54–43.80 |
+| `Vec<u8>`  | `BufReader` + `mem::take`            |   32.13–32.86 |      72.82–76.74 |      125.10–127.96 |    31.84–39.26 |
+| `Vec<u8>`  | `LeftoverReader` + `view.take_owned` |   29.99–31.46 |      67.01–68.61 |      112.81–117.40 |    37.23–45.90 |
+| `Vec<u8>`  | `BufReader` + `read_until`           |   45.23–45.68 |    106.29–108.29 |      174.49–179.75 |    41.28–45.17 |
+| `Vec<u8>`  | `leftover::read_until`               |   35.03–36.17 |      76.92–79.37 |      128.95–130.74 |    31.65–38.02 |
 
-The tests used Rust 1.101.0-nightly on Linux under WSL2, with an Intel
-i7-13700KF. Initial buffers were 8 KiB for payloads through 1500 B and 1 MiB
-for larger payloads. Each record included a newline, and owned results were
-dropped before reading the next record. Keeping results longer may change
-performance. Each size was measured in three runs of 13 rounds, with four
-passes per round. These are historical results: the benchmark lineup and
-Cargo build settings have since changed. The command below runs the current
-per-size comparison, rather than reproducing the original configuration:
+The `LeftoverReader` rows wrap a `BufReader`. Both `read_until` calls also
+use a `BufReader` and write each line into a fresh `Vec<u8>`. The
+`BufReader` rows labeled `to_vec` and `mem::take` differ only when a line
+spans reads. Both collect its pieces in a temporary `Vec`. The former
+copies the completed line to reuse that storage, and the latter hands the
+`Vec` to the caller.
 
-```sh
-cargo +nightly bench --bench reading --features nightly -- --summary=no
-```
-
-See [benchmarks](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md)
-for the other options.
+The same benchmark also reads files in which every line has the same
+payload length. Its [per-size table](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md#fixed-payload-sizes)
+lets you compare these operations at each of the 82 measured sizes.

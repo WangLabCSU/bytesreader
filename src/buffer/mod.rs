@@ -1,7 +1,7 @@
 //! Reusable byte buffering and storage management.
 
-// Examples retain the intended public import path. While this module is private,
-// their code is checked by the example_* unit tests instead of external doctests.
+// BytesBuf is private. The example_* unit tests exercise these snippets within
+// the module, where BytesBuf is in scope.
 
 #[cfg(feature = "nightly")]
 use std::io::BorrowedBuf;
@@ -35,8 +35,6 @@ pub use self::buffer::Buffer;
 /// # Examples
 ///
 /// ```ignore
-/// use bytesreader::BytesBuf;
-///
 /// let mut buffer = BytesBuf::with_capacity(8);
 /// buffer.extend_from_slice(b"abcdef");
 ///
@@ -214,8 +212,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::with_capacity(32);
     /// buf.extend_from_slice(b"hello");
     /// let capacity = buf.capacity();
@@ -235,8 +231,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello world");
     /// buf.consume(6);
@@ -265,8 +259,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"<hello>tail");
     /// let bytes = buf.take_bytes(1..6, Some(7));
@@ -298,7 +290,7 @@ impl BytesBuf {
                 match consume.checked_sub(end) {
                     Some(addition) => self.split_bytes(range, addition),
                     None => {
-                        let view = self.take_view_with_consume(range, consume);
+                        let view = self.take_view_impl(range, Some(consume));
                         let mut bytes = BytesMut::with_capacity(view.len());
                         bytes.extend_from_slice(view);
                         bytes
@@ -378,8 +370,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello world");
     /// let view = buf.take_view(6..11, Some(6));
@@ -395,17 +385,11 @@ impl BytesBuf {
     #[inline(always)]
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
     pub fn take_view(&mut self, range: impl RangeBounds<usize>, consume: Option<usize>) -> &[u8] {
-        // Dispatch before range handling. Combining the two paths regressed some
-        // small-record file benchmarks with explicit consumption. Keep the private
-        // extraction paths separate so each can optimize with its caller.
-        match consume {
-            Some(consume) => self.take_view_with_consume(range, consume),
-            None => self.take_view_with_none(range),
-        }
+        self.take_view_impl(range, consume)
     }
 
     #[inline]
-    fn take_view_with_consume(&mut self, range: impl RangeBounds<usize>, consume: usize) -> &[u8] {
+    fn take_view_impl(&mut self, range: impl RangeBounds<usize>, consume: Option<usize>) -> &[u8] {
         let len = self.remaining();
         let end = match range.end_bound() {
             Bound::Included(&end) => end.checked_add(1).expect("range end overflow"),
@@ -417,6 +401,9 @@ impl BytesBuf {
             Bound::Excluded(&start) => start.checked_add(1).expect("range start overflow"),
             Bound::Unbounded => 0,
         };
+        // Selecting the count here lets callers with a runtime Option share
+        // the range checks and cursor update across both cases.
+        let consume = consume.unwrap_or(end);
         assert!(start <= end && end <= len, "view range out of bounds");
         assert!(consume <= len, "cannot consume more bytes than remain");
         // SAFETY: start and consume are at most filled - consumed, so both
@@ -433,41 +420,11 @@ impl BytesBuf {
         unsafe { slice::from_raw_parts(self.buf.as_ptr().add(offset), end - start) }
     }
 
-    #[inline]
-    fn take_view_with_none(&mut self, range: impl RangeBounds<usize>) -> &[u8] {
-        let len = self.remaining();
-        let end = match range.end_bound() {
-            Bound::Included(&end) => end.checked_add(1).expect("range end overflow"),
-            Bound::Excluded(&end) => end,
-            Bound::Unbounded => len,
-        };
-        let start = match range.start_bound() {
-            Bound::Included(&start) => start,
-            Bound::Excluded(&start) => start.checked_add(1).expect("range start overflow"),
-            Bound::Unbounded => 0,
-        };
-        assert!(start <= end && end <= len, "view range out of bounds");
-        // SAFETY: start <= end <= filled - consumed keeps both offsets
-        // within filled and preserves consumed <= filled.
-        let offset = self.consumed + start;
-        self.consumed += end;
-
-        // SAFETY: the checked range lies within the previously remaining data.
-        // start <= end makes end - start valid, and offset + (end - start)
-        // is at most buf.len(). Consuming changes only the position, so those
-        // initialized bytes remain in place. BytesMut provides a non-null,
-        // byte-aligned pointer, including for an empty slice. The returned
-        // borrow prevents further mutation.
-        unsafe { slice::from_raw_parts(self.buf.as_ptr().add(offset), end - start) }
-    }
-
     /// Consumes the first `amt` bytes from the buffer.
     ///
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello world");
     /// buf.consume(6);
@@ -504,8 +461,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"abc");
     /// let mut prefix = [0; 2];
@@ -540,8 +495,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"abc");
     /// buf.consume(2);
@@ -568,8 +521,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::with_capacity(16);
     /// buf.extend_from_slice(b"hello world");
     /// buf.consume(6);
@@ -602,8 +553,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"old:hello");
     /// buf.consume(4);
@@ -640,8 +589,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::with_capacity(8);
     /// buf.extend_from_slice(b"abcdefgh");
     /// buf.consume(4);
@@ -868,8 +815,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello world");
     /// let first = buf.split_to(5);
@@ -919,8 +864,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello world");
     /// let second = buf.split_off(5);
@@ -958,8 +901,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello");
     /// buf.extend_from_slice(b" world");
@@ -1011,8 +952,6 @@ impl BytesBuf {
     /// # Examples
     ///
     /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"old:abc");
     /// buf.consume(4);
@@ -1098,7 +1037,6 @@ impl Buf for BytesBuf {
     ///
     /// ```ignore
     /// use bytes::Buf;
-    /// use bytesreader::BytesBuf;
     ///
     /// let mut buf = BytesBuf::new();
     /// buf.extend_from_slice(b"hello world");

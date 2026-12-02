@@ -30,7 +30,9 @@ const DEFAULT_BUF_SIZE: usize = cfg_select! {
 /// [`read_more`](Self::read_more) appends input without consuming the data
 /// already in the buffer. This lets you accumulate a complete record across
 /// multiple reads, even when it exceeds the initial capacity.
-/// [`fill_buf`](Self::fill_buf) reads only when the buffer is empty.
+/// As with [`BufReader`](io::BufReader), [`fill_buf`](Self::fill_buf) reads
+/// only when the buffer is empty. The reader supports [`Read`] and [`BufRead`],
+/// and [`Seek`] when the source does.
 ///
 /// Use [`take_view`](Self::take_view) to borrow a slice without copying, or
 /// [`take_bytes`](Self::take_bytes) to take owned bytes that can outlive the
@@ -38,21 +40,10 @@ const DEFAULT_BUF_SIZE: usize = cfg_select! {
 /// the source. Taking owned bytes avoids copying when all selected bytes are
 /// consumed.
 ///
-/// The performance benefit of [`take_bytes`](Self::take_bytes) appears mainly
-/// for larger items in the [benchmarks](crate#performance). For small items
-/// that need owned storage, `take_view(...).to_vec()` can be faster; it copies
-/// the selection into a [`Vec<u8>`].
-///
-/// It provides all stable methods of [`BufReader`](io::BufReader), including
-/// the [`Read`] and [`BufRead`] methods. Sources that implement [`Seek`] also
-/// support seeking through the reader.
-///
-/// The default policy grows the buffer as needed, which may allocate or copy
-/// data. Use [`with_policy`](Self::with_policy) to customize buffer management.
-///
-/// Capacity is not a memory limit. The default policy can grow the buffer from
-/// zero capacity. Taking owned bytes can reduce its capacity, and later reads
-/// can increase it again.
+/// The default policy grows the buffer as needed, even from zero capacity.
+/// Making room may allocate or copy data. Taking owned bytes can reduce the
+/// current capacity. Use [`with_policy`](Self::with_policy) to choose how the
+/// reader reuses space and grows the buffer.
 ///
 /// Dropping the reader or calling [`into_inner`](Self::into_inner) discards
 /// data still in the buffer without rewinding the source. Reading directly
@@ -270,10 +261,9 @@ impl<R: ?Sized, P> BytesReader<R, P> {
     /// they are copied into new storage instead. Splitting can also allocate.
     /// This method does not read from the source.
     ///
-    /// Avoiding the copy benefits mainly larger items in the
-    /// [benchmarks](crate#performance). For small items, copying with
-    /// `take_view(range, consume).to_vec()` can be faster and returns an owned
-    /// [`Vec<u8>`]. See [`take_view`](Self::take_view).
+    /// For small records that need owned storage, [`take_view`](Self::take_view)
+    /// followed by `to_vec()` copies the selected bytes into a [`Vec<u8>`].
+    /// See the [record-reading benchmarks](crate#performance) for timings.
     ///
     /// # Panics
     ///
@@ -292,13 +282,12 @@ impl<R: ?Sized, P> BytesReader<R, P> {
 impl<R: ?Sized + Read, P: BufferPolicy> BytesReader<R, P> {
     /// Appends input to the buffer without consuming existing data.
     ///
-    /// Reads from the source once and returns the number of bytes added.
+    /// After the policy makes room, reads from the source once and returns
+    /// the number of bytes added.
     /// Returns `Ok(0)` when the source returns no data. Later calls may still
     /// read more input.
     ///
-    /// The configured policy makes room before each read and may allocate,
-    /// copy data, or discard consumed bytes. The default policy grows the
-    /// buffer as needed.
+    /// Making room may allocate, copy buffered data, or discard consumed bytes.
     ///
     /// # Errors
     ///
@@ -307,7 +296,9 @@ impl<R: ?Sized + Read, P: BufferPolicy> BytesReader<R, P> {
     /// retried.
     ///
     /// On error, no input is added to the buffer. Changes made while preparing
-    /// space are not rolled back, including changes to the policy's state.
+    /// space are not rolled back. With the `nightly` feature, a source that
+    /// supplies bytes and then returns an error from `read_buf` may have
+    /// advanced past those bytes.
     ///
     /// # Panics
     ///
@@ -360,7 +351,8 @@ impl<R: ?Sized + Seek, P> BytesReader<R, P> {
     /// # Errors
     ///
     /// Returns source seek errors when the destination is outside the buffer.
-    /// See [`seek`](Seek::seek) for the effect of a failed seek.
+    /// If the reader must rewind the source before applying `offset`, a
+    /// successful rewind discards the buffer even if the subsequent seek fails.
     ///
     /// # Examples
     ///

@@ -2,47 +2,156 @@
 
 ## reading
 
-Compare complete record reads with `BytesReader`, `LeftoverReader<BufReader<_>>`,
-`std::io::BufReader`, and `BytesMut`. Results are grouped by item type and show
-median, minimum, and maximum times, along with throughput.
+The `reading` benchmark times how long it takes `BytesReader`,
+`LeftoverReader<BufReader<_>>`, `std::io::BufReader`, and `BytesMut` to
+read a complete line, including the newline. It compares methods that
+return the same type and reports median, minimum, and maximum time per
+record along with throughput.
 
-The `leftover` comparisons use `fill_view` with `take_view` for borrowed
-records and `take_owned` for a new `Vec<u8>` per record. Both accumulate
-records that span reads. A separate `leftover::read_until` comparison uses
-a fresh `Vec` per record, matching the standard `read_until` comparison.
-All methods use the same input and initial buffer capacity, and verify
-every record byte before timing. Default comparisons use 16 timed rounds;
-`--aligned-records` includes six additional controls and uses 22 rounds.
+For borrowed lines, the `leftover` adapter uses `fill_view` and `take_view`.
+For owned lines, it uses `take_owned` to return a `Vec<u8>`. Both accumulate
+pieces when a line spans reads. The benchmark also compares
+`leftover::read_until` with `BufRead::read_until`, giving each a fresh
+`Vec` for every line.
+
+By default, each input mixes record lengths. The benchmark reads that
+input from memory and from a cached file. For each source, it checks every
+returned byte before timing the methods over 16 rounds with the same
+initial buffer capacity.
 
 ```sh
 cargo bench --bench reading
 ```
 
-Pass options after `--`, for example: `cargo bench --bench reading -- --summary=no`.
+Pass options to the reading benchmark after `--`.
 
-| Argument             | Effect                                   |
-| -------------------- | ---------------------------------------- |
-| `--summary=yes`      | Compare mixed sizes (default).           |
-| `--summary=no`       | Compare each payload size separately.    |
-| `--show-round-times` | Also print the time for each round.      |
-| `--aligned-records`  | Compare records that fit in one read.    |
-| `--test`             | Verify output without timing.            |
+| Argument             | Effect                                                             |
+| -------------------- | ------------------------------------------------------------------ |
+| `--summary=yes`      | Compare mixed sizes (default).                                     |
+| `--summary=no`       | Compare each payload size separately.                              |
+| `--aligned-records`  | Compare borrowing and copying when each chunk holds whole lines.   |
+| `--show-round-times` | Print each timed round with `--summary=no` or `--aligned-records`. |
+| `--test`             | Verify output without timing.                                      |
 
-`--show-round-times` requires `--summary=no` or `--aligned-records`.
-Individual payloads range from 0 to 1500 B in 20 B steps, then 4, 8, 16, 32,
-64 and 100 KiB. Each record also includes a newline byte.
+<a name="fixed-payload-sizes"></a>
 
-`--aligned-records` adds a table comparing `take_view` with `fill_buf`,
-slicing, and `consume` when each record arrives in one read. It includes
-borrowed and copied results. A short read can split a record and cause these
-tests to fail.
+To compare the same methods at a single record length, pass `--summary=no`.
+This runs the benchmark once per payload size on a cached file. Every line
+in that file contains the listed number of payload bytes followed by a newline.
+
+```sh
+cargo bench --bench reading -- --summary=no
+```
+
+<details>
+<summary>Time per record at all 82 payload sizes (ns)</summary>
+
+Each cell shows the median of three run medians, in nanoseconds per record.
+The initial buffer was 8 KiB for payloads up to 1,500 B and 1 MiB for larger
+payloads. The `std` columns use `std::io::BufReader`. The leftover view and
+owned columns use `LeftoverReader<BufReader<_>>`. Both `read_until` columns
+use a fresh `Vec<u8>` for each line.
+
+Measurements ran on an Intel Core i7-13700KF under WSL2 with Rust
+1.101.0-nightly (`7189d39d9`) and the `nightly` feature. Each run used one
+CPU, two warm-ups, and 16 timed rounds of four passes each. Method order
+rotated each round. Both timings and the relative performance of the readers
+can vary across machines.
+
+| Payload | `take_view` | std slice | leftover view | `take_bytes` | std `BytesMut` | view + `to_vec` | std `to_vec` | std `mem::take` | leftover owned | std `read_until` | leftover `read_until` |
+| ------: | ----------: | --------: | ------------: | -----------: | -------------: | --------------: | -----------: | --------------: | -------------: | ---------------: | --------------------: |
+|     0 B |        4.39 |      4.68 |          4.82 |        16.11 |          11.06 |            9.69 |         9.62 |            9.50 |           9.52 |            13.79 |                 13.02 |
+|    20 B |        5.92 |      5.97 |          6.09 |        17.90 |          11.67 |           10.42 |        10.40 |           10.39 |          10.26 |            18.50 |                 13.65 |
+|    40 B |        7.83 |      7.71 |          7.68 |        20.08 |          13.77 |           12.29 |        12.24 |           12.07 |          12.18 |            19.94 |                 16.55 |
+|    60 B |        8.87 |      8.63 |          8.28 |        21.43 |          15.29 |           14.60 |        13.89 |           14.21 |          13.14 |            21.64 |                 16.83 |
+|    80 B |       10.00 |     10.06 |          9.94 |        22.71 |          16.78 |           16.03 |        15.35 |           15.80 |          15.26 |            24.98 |                 19.01 |
+|   100 B |       11.31 |     11.12 |         11.28 |        24.38 |          18.20 |           17.52 |        17.19 |           17.84 |          17.10 |            25.92 |                 20.29 |
+|   120 B |       13.03 |     12.64 |         12.54 |        25.49 |          19.85 |           18.83 |        18.31 |           19.28 |          17.40 |            26.82 |                 22.04 |
+|   140 B |       14.99 |     14.05 |         13.97 |        26.67 |          20.40 |           19.71 |        18.82 |           19.93 |          19.17 |            29.93 |                 23.76 |
+|   160 B |       16.32 |     14.45 |         14.75 |        28.38 |          19.94 |           20.98 |        19.10 |           20.07 |          18.95 |            31.55 |                 23.46 |
+|   180 B |       17.05 |     16.38 |         16.70 |        28.95 |          24.45 |           22.81 |        22.13 |           23.05 |          22.41 |            33.83 |                 26.50 |
+|   200 B |       18.47 |     17.56 |         17.97 |        30.19 |          24.73 |           23.71 |        22.68 |           23.66 |          22.70 |            34.69 |                 27.69 |
+|   220 B |       20.13 |     18.01 |         18.41 |        32.64 |          25.46 |           25.91 |        23.55 |           25.31 |          23.69 |            36.33 |                 28.13 |
+|   240 B |       21.80 |     19.00 |         19.04 |        33.30 |          25.64 |           27.44 |        24.09 |           25.71 |          24.11 |            38.88 |                 28.93 |
+|   260 B |       22.54 |     20.17 |         20.14 |        35.10 |          28.81 |           29.22 |        27.00 |           28.72 |          27.02 |            40.89 |                 31.73 |
+|   280 B |       24.00 |     23.12 |         23.56 |        35.67 |          31.09 |           31.19 |        30.55 |           32.79 |          29.84 |            44.14 |                 35.07 |
+|   300 B |       25.35 |     24.05 |         24.25 |        36.87 |          32.14 |           32.70 |        31.02 |           33.72 |          31.55 |            47.25 |                 36.16 |
+|   320 B |       26.76 |     24.70 |         24.82 |        39.03 |          33.14 |           33.69 |        31.93 |           34.05 |          31.60 |            50.18 |                 36.89 |
+|   340 B |       27.75 |     26.79 |         26.48 |        39.94 |          34.80 |           34.64 |        34.21 |           36.43 |          34.38 |            51.62 |                 39.31 |
+|   360 B |       29.46 |     26.59 |         26.55 |        41.34 |          35.36 |           36.32 |        33.86 |           36.14 |          33.98 |            51.38 |                 39.33 |
+|   380 B |       30.76 |     28.55 |         29.17 |        42.57 |          38.16 |           37.33 |        36.46 |           38.66 |          36.41 |            55.19 |                 41.79 |
+|   400 B |       32.02 |     31.12 |         30.29 |        44.16 |          39.62 |           40.92 |        38.43 |           41.85 |          38.86 |            59.34 |                 44.11 |
+|   420 B |       33.30 |     31.63 |         31.55 |        45.40 |          41.69 |           40.77 |        40.80 |           42.67 |          40.59 |            60.29 |                 45.82 |
+|   440 B |       34.46 |     33.19 |         33.30 |        46.17 |          43.60 |           46.20 |        43.48 |           45.88 |          44.59 |            66.84 |                 48.64 |
+|   460 B |       36.15 |     34.24 |         34.54 |        48.57 |          44.35 |           44.02 |        42.27 |           45.67 |          42.59 |            65.39 |                 48.17 |
+|   480 B |       36.84 |     34.65 |         34.65 |        48.33 |          43.64 |           45.22 |        42.85 |           45.58 |          42.51 |            68.98 |                 48.88 |
+|   500 B |       37.63 |     36.96 |         36.28 |        49.59 |          46.53 |           46.61 |        45.46 |           47.46 |          44.53 |            74.39 |                 52.06 |
+|   520 B |       39.92 |     38.55 |         38.32 |        52.47 |          47.61 |           48.03 |        46.66 |           50.36 |          46.88 |            76.66 |                 53.09 |
+|   540 B |       40.97 |     39.27 |         39.81 |        52.71 |          49.97 |           49.64 |        47.60 |           50.16 |          47.79 |            80.37 |                 54.24 |
+|   560 B |       43.29 |     40.08 |         40.78 |        54.94 |          52.21 |           54.43 |        51.02 |           53.79 |          51.38 |            86.10 |                 57.89 |
+|   580 B |       43.96 |     42.39 |         42.17 |        56.02 |          51.54 |           51.46 |        50.71 |           54.35 |          51.33 |            85.81 |                 57.59 |
+|   600 B |       45.27 |     42.93 |         43.04 |        56.81 |          52.78 |           53.65 |        51.39 |           55.27 |          51.80 |            85.25 |                 58.56 |
+|   620 B |       47.17 |     44.90 |         44.36 |        58.91 |          55.21 |           54.56 |        52.70 |           57.04 |          53.93 |            89.41 |                 60.51 |
+|   640 B |       48.51 |     44.20 |         44.77 |        59.38 |          54.62 |           57.26 |        51.81 |           56.02 |          53.29 |            90.38 |                 60.64 |
+|   660 B |       49.47 |     46.21 |         46.54 |        60.85 |          57.37 |           58.55 |        54.55 |           60.09 |          55.17 |            92.66 |                 63.07 |
+|   680 B |       51.03 |     47.92 |         48.36 |        61.72 |          58.74 |           59.35 |        55.87 |           62.03 |          57.79 |            93.57 |                 65.24 |
+|   700 B |       52.85 |     49.00 |         49.13 |        63.92 |          60.00 |           60.54 |        57.44 |           61.60 |          58.87 |            97.23 |                 66.77 |
+|   720 B |       53.60 |     50.29 |         50.30 |        65.12 |          61.49 |           62.51 |        59.20 |           62.70 |          59.03 |           100.75 |                 67.69 |
+|   740 B |       55.29 |     52.62 |         53.07 |        66.05 |          62.72 |           63.20 |        60.16 |           66.41 |          62.02 |           101.13 |                 70.64 |
+|   760 B |       58.89 |     52.51 |         53.84 |        68.82 |          64.39 |           70.35 |        64.57 |           68.24 |          64.12 |           109.87 |                 74.97 |
+|   780 B |       59.12 |     55.26 |         55.05 |        69.67 |          66.16 |           67.22 |        63.77 |           70.68 |          65.66 |           107.82 |                 74.38 |
+|   800 B |       60.46 |     56.18 |         55.40 |        71.68 |          66.42 |           70.04 |        65.09 |           69.72 |          66.05 |           108.80 |                 77.65 |
+|   820 B |       63.38 |     57.31 |         57.36 |        73.97 |          69.42 |           72.88 |        67.16 |           73.93 |          67.64 |           110.46 |                 76.64 |
+|   840 B |       63.34 |     57.95 |         59.43 |        74.41 |          71.57 |           72.91 |        67.16 |           74.09 |          70.41 |           111.97 |                 81.37 |
+|   860 B |       66.22 |     60.42 |         59.28 |        75.51 |          71.02 |           73.64 |        69.04 |           74.65 |          69.38 |           116.33 |                 80.38 |
+|   880 B |       66.51 |     61.61 |         62.57 |        77.51 |          72.04 |           75.61 |        70.55 |           76.88 |          70.44 |           119.79 |                 82.01 |
+|   900 B |       66.72 |     62.53 |         63.78 |        76.88 |          74.32 |           75.39 |        70.97 |           77.90 |          72.74 |           118.32 |                 83.18 |
+|   920 B |       70.70 |     65.30 |         64.11 |        80.32 |          76.25 |           78.43 |        73.54 |           80.07 |          75.30 |           120.65 |                 86.02 |
+|   940 B |       70.20 |     64.61 |         66.28 |        81.05 |          77.98 |           79.98 |        75.79 |           81.81 |          75.12 |           123.95 |                 87.80 |
+|   960 B |       72.26 |     65.98 |         66.22 |        82.42 |          81.10 |           81.56 |        74.69 |           85.42 |          77.62 |           126.67 |                 90.24 |
+|   980 B |       72.51 |     67.45 |         67.23 |        82.92 |          81.35 |           81.32 |        77.70 |           85.19 |          78.43 |           128.43 |                 91.25 |
+| 1,000 B |       73.97 |     68.71 |         68.98 |        87.63 |          81.64 |           83.89 |        79.07 |           86.08 |          80.16 |           127.10 |                 91.70 |
+| 1,020 B |       73.14 |     64.04 |         67.54 |        84.70 |          79.29 |           83.35 |        74.30 |           80.56 |          76.71 |           125.13 |                 87.05 |
+| 1,040 B |       79.23 |     70.34 |         70.90 |        90.52 |         106.26 |          109.81 |       102.72 |          108.02 |         103.00 |           151.95 |                111.95 |
+| 1,060 B |       79.98 |     72.28 |         71.91 |        90.51 |          99.58 |          105.94 |        97.73 |          101.43 |          98.58 |           146.56 |                104.13 |
+| 1,080 B |       80.02 |     72.76 |         74.87 |        90.43 |         105.99 |          116.81 |       103.38 |          112.63 |         106.75 |           155.98 |                113.47 |
+| 1,100 B |       81.12 |     75.45 |         74.12 |        93.07 |         113.67 |          106.33 |       114.08 |          104.44 |         102.69 |           147.35 |                107.08 |
+| 1,120 B |       82.20 |     75.47 |         75.31 |        92.89 |          96.40 |          103.76 |        96.00 |          103.32 |          95.58 |           152.32 |                105.21 |
+| 1,140 B |       83.78 |     76.21 |         79.15 |        91.98 |         107.46 |          109.28 |       106.67 |          111.94 |         104.16 |           158.40 |                115.42 |
+| 1,160 B |       84.02 |     78.55 |         80.65 |        95.43 |         105.18 |          111.19 |       104.07 |          110.26 |         106.31 |           155.84 |                114.08 |
+| 1,180 B |       90.27 |     79.32 |         80.42 |       100.71 |         109.11 |          113.16 |       104.30 |          109.49 |         106.88 |           157.91 |                112.10 |
+| 1,200 B |       90.52 |     81.66 |         81.27 |        99.07 |         113.76 |          124.66 |       113.45 |          117.71 |         111.60 |           169.34 |                119.24 |
+| 1,220 B |       91.38 |     82.42 |         82.59 |       100.45 |         112.80 |          115.24 |       109.24 |          112.78 |         110.26 |           162.18 |                115.64 |
+| 1,240 B |       92.90 |     83.02 |         85.86 |       103.09 |         114.90 |          116.78 |       111.38 |          114.39 |         111.91 |           161.77 |                117.44 |
+| 1,260 B |       92.38 |     87.39 |         84.87 |       103.95 |         120.88 |          126.09 |       118.72 |          124.03 |         115.79 |           175.19 |                126.54 |
+| 1,280 B |       94.00 |     84.89 |         86.58 |       102.97 |         116.87 |          116.53 |       115.14 |          114.37 |         111.88 |           165.59 |                118.26 |
+| 1,300 B |       93.87 |     88.06 |         88.00 |       104.66 |         120.25 |          122.06 |       118.39 |          117.07 |         116.17 |           174.36 |                122.31 |
+| 1,320 B |       95.18 |     83.08 |         87.12 |       106.59 |         120.86 |          130.52 |       118.19 |          126.95 |         119.16 |           177.78 |                129.72 |
+| 1,340 B |       95.68 |     89.53 |         90.87 |       106.16 |         120.90 |          122.55 |       119.93 |          121.02 |         114.33 |           174.36 |                122.77 |
+| 1,360 B |       96.62 |     90.82 |         92.69 |       108.59 |         123.28 |          122.88 |       118.16 |          122.26 |         120.19 |           176.22 |                125.56 |
+| 1,380 B |      106.55 |     91.82 |         92.16 |       114.49 |         122.44 |          135.49 |       120.31 |          128.58 |         119.18 |           182.24 |                131.94 |
+| 1,400 B |      107.05 |     94.03 |         96.57 |       116.97 |         125.60 |          132.88 |       124.94 |          125.13 |         123.97 |           180.43 |                129.91 |
+| 1,420 B |      108.12 |     92.84 |         93.04 |       116.78 |         125.45 |          136.28 |       123.07 |          128.09 |         121.12 |           179.22 |                127.39 |
+| 1,440 B |      108.80 |     94.39 |         98.14 |       117.75 |         123.23 |          134.02 |       121.89 |          127.38 |         123.16 |           186.42 |                128.76 |
+| 1,460 B |      108.82 |     91.87 |         90.30 |       119.51 |         109.49 |          126.44 |       108.91 |          119.70 |         108.09 |           178.78 |                122.68 |
+| 1,480 B |      109.94 |     99.65 |        100.11 |       120.00 |         133.10 |          137.62 |       134.00 |          135.11 |         132.94 |           187.38 |                137.05 |
+| 1,500 B |      110.35 |     98.72 |        101.10 |       120.72 |         129.41 |          138.46 |       127.79 |          131.36 |         128.55 |           195.08 |                135.51 |
+|   4 KiB |      244.63 |    241.42 |        247.76 |       251.98 |         279.40 |          283.34 |       277.09 |          277.70 |         280.70 |           392.00 |                281.02 |
+|   8 KiB |      492.30 |    490.61 |        496.17 |       502.51 |         555.38 |          547.02 |       548.47 |          531.94 |         544.42 |           751.03 |                554.46 |
+|  16 KiB |      965.66 |    972.99 |        969.61 |       973.65 |       1,072.46 |        1,088.82 |     1,097.39 |        1,041.75 |       1,071.79 |         1,498.08 |              1,058.07 |
+|  32 KiB |    1,879.02 |  1,890.84 |      1,921.58 |     1,913.49 |       2,354.27 |        2,344.56 |     2,300.55 |        2,290.90 |       2,334.48 |         3,083.34 |              2,286.93 |
+|  64 KiB |    3,745.21 |  3,462.36 |      3,599.89 |     3,831.06 |       4,472.10 |        4,853.07 |     4,452.14 |        4,314.65 |       4,573.12 |         5,966.47 |              4,497.54 |
+| 100 KiB |    5,820.58 |  5,553.07 |      5,542.91 |     5,884.42 |       7,143.70 |        7,493.61 |     7,263.60 |        6,918.29 |       7,020.16 |         9,412.79 |              6,773.58 |
+
+</details>
 
 ## methods
 
 Compare `read_exact`, `read_vectored`, `read_to_end` and `read_to_string` on
 `BytesReader` and `std::io::BufReader`. The benchmark also includes a
-`BytesReader` wrapper that uses the default `Read` methods. Results are in
-milliseconds per file and MiB/s.
+`BytesReader` wrapper that forwards only `read` so the four measured methods
+use their default implementations. Times are milliseconds per 4 MiB file,
+and throughput is in MiB/s.
 
 ```sh
 cargo bench --bench methods
@@ -60,13 +169,12 @@ Enable the `hotpath` feature to measure functions in the library and the
 cargo run --profile profiling --example profile --features hotpath -- owned 180 8192 3
 ```
 
-The arguments select the record mode (`bytes`, `view`, or `owned`), payload
-size, initial buffer capacity, and number of passes. Use
-`--features hotpath-alloc` to include allocation tracking. Profiling adds
-measurement overhead, so use the benchmarks above for performance comparisons.
+The first argument selects how to return each record. `bytes` splits off a
+`BytesMut`, `view` borrows a slice, and `owned` copies the slice into a
+`Vec<u8>`. The remaining arguments are payload size in bytes, initial buffer
+capacity in bytes, and number of passes. The buffer must hold at least two
+records including their newlines, and the pass count must be positive.
 
-The buffer must hold at least two complete records, including their newline
-bytes, and the number of passes must be positive.
-
-Both profiling features are disabled by default. Without either feature,
-the example runs without instrumentation and `hotpath` is not compiled.
+Use `--features hotpath-alloc` to include allocation tracking. Both profiling
+features are optional. Instrumentation adds overhead, so use the benchmarks
+above to compare timings.

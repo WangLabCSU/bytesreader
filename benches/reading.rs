@@ -1,10 +1,11 @@
-//! Compare complete LF-delimited Items using identical input and initial buffer
-//! capacities. Small, medium, and large groups use 20-byte steps up to
-//! 500 B, 1000 B, and 1500 B respectively, including LF.
-//! A fourth read-only workload uses Items larger than the initial buffer.
-//! Run with `cargo bench --bench reading`; add `--features nightly` on nightly
-//! Rust to use Read::read_buf.
-//! Pass `--summary=no` to measure each payload size separately on file input.
+//! Compare reads of newline-delimited records from memory and cached files.
+//! The three smaller mixes cover 20–1,500 bytes per record in 20-byte steps,
+//! including the newline. The fourth mix uses records larger than the buffer's
+//! initial capacity.
+//!
+//! Run `cargo bench --bench reading` for mixed record lengths or add
+//! `-- --summary=no` for fixed payload sizes on cached files. Payload sizes
+//! exclude the newline.
 
 #![cfg_attr(feature = "nightly", feature(core_io_borrowed_buf, read_buf))]
 

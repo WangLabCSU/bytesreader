@@ -1,6 +1,8 @@
-//! Profile complete sequential file reads with a buffer larger than each Item.
+//! Profile sequential reads of newline-delimited records from a file.
 //!
-//! Arguments: `bytes|view|owned`, payload bytes, capacity bytes, passes.
+//! Use `bytes` to split off a `BytesMut`, `view` to borrow a slice, or
+//! `owned` to copy a slice into a `Vec<u8>`. The remaining arguments are
+//! payload bytes (excluding the newline), buffer capacity in bytes, and passes.
 
 use std::fs::{File, OpenOptions};
 use std::hint::black_box;
