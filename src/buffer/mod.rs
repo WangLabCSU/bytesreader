@@ -11,6 +11,12 @@ use std::{ptr, slice};
 
 use bytes::{Buf, Bytes, BytesMut};
 
+// The Buffer view has its own module within the buffer implementation.
+#[allow(clippy::module_inception)]
+mod buffer;
+
+pub use self::buffer::Buffer;
+
 /// A growable byte buffer with space for incoming data.
 ///
 /// Add data with [`extend_from_slice`](Self::extend_from_slice), or read it
@@ -22,7 +28,8 @@ use bytes::{Buf, Bytes, BytesMut};
 /// choose how much input to consume. To discard data without returning it,
 /// use [`consume`](Self::consume).
 ///
-/// Adding data can allocate or copy existing bytes to make room. The initial
+/// Extending the buffer can allocate or copy existing bytes to make room.
+/// Reading from a source uses only the available append space. The initial
 /// capacity is not a limit on how much data the buffer can hold.
 ///
 /// # Examples
@@ -146,6 +153,12 @@ impl BytesBuf {
         })
     }
 
+    /// Borrows a view for inspecting and managing buffer space.
+    #[inline]
+    pub fn as_buffer(&mut self) -> Buffer<'_> {
+        Buffer::new(self)
+    }
+
     /// Returns the buffer's capacity in bytes, including consumed space.
     ///
     /// Use [`spare`](Self::spare) for the space currently available to append
@@ -165,7 +178,6 @@ impl BytesBuf {
     /// Returns the number of consumed bytes still held in the buffer.
     ///
     /// These bytes can be restored with [`unconsume`](Self::unconsume).
-    /// Discarding consumed bytes reduces this count.
     #[inline]
     pub fn consumed(&self) -> usize {
         self.consumed
@@ -181,9 +193,6 @@ impl BytesBuf {
     ///
     /// For example, appending six bytes and consuming two leaves `filled()`
     /// at six and [`remaining`](Self::remaining) at four.
-    ///
-    /// Consuming data does not change this count. Discarding consumed bytes
-    /// or splitting off data reduces it; appending data increases it.
     #[inline]
     pub fn filled(&self) -> usize {
         // SAFETY: both regions fit within buf.len(), so their sum cannot overflow.
@@ -254,6 +263,19 @@ impl BytesBuf {
     /// its bytes. Splitting may still allocate. All indices refer to the
     /// buffer before this call.
     ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use bytesreader::BytesBuf;
+    ///
+    /// let mut buf = BytesBuf::new();
+    /// buf.extend_from_slice(b"<hello>tail");
+    /// let bytes = buf.take_bytes(1..6, Some(7));
+    ///
+    /// assert_eq!(&bytes[..], b"hello");
+    /// assert_eq!(buf.buffer(), b"tail");
+    /// ```
+    ///
     /// # Panics
     ///
     /// Panics if the range is invalid or you ask to consume more bytes than remain.
@@ -294,21 +316,7 @@ impl BytesBuf {
     /// and leaves `tail`. All indices refer to [`buffer`](Self::buffer)
     /// before the call.
     ///
-    /// May allocate, but does not copy the bytes. The returned bytes can be
-    /// modified independently and remain valid after the buffer is dropped.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use bytesreader::BytesBuf;
-    ///
-    /// let mut buf = BytesBuf::new();
-    /// buf.extend_from_slice(b"<hello>tail");
-    /// let bytes = buf.take_bytes(1..6, Some(7));
-    ///
-    /// assert_eq!(&bytes[..], b"hello");
-    /// assert_eq!(buf.buffer(), b"tail");
-    /// ```
+    /// May allocate, but does not copy the bytes.
     ///
     /// # Panics
     ///
@@ -366,7 +374,7 @@ impl BytesBuf {
     /// Both arguments refer to [`buffer`](Self::buffer) before the call.
     /// The slice can include bytes that remain in the buffer.
     ///
-    /// No bytes are copied. Finish using the slice before modifying the buffer.
+    /// No bytes are copied.
     ///
     /// # Examples
     ///
@@ -581,9 +589,7 @@ impl BytesBuf {
     /// ```
     #[inline]
     pub fn compact(&mut self) {
-        if self.is_empty() {
-            self.clear();
-        } else if self.consumed != 0 {
+        if self.consumed != 0 {
             // SAFETY: consumed + remaining <= buf.len() bounds the source end
             // without overflow; the destination ends at remaining <= buf.len().
             // Source and destination overlap when less than half the data
@@ -596,11 +602,9 @@ impl BytesBuf {
 
     /// Reserves space to append at least `additional` more bytes.
     ///
-    /// May reserve more space than requested and discard consumed bytes
-    /// when needed.
-    ///
-    /// If enough space is already available, this does not allocate or copy.
-    /// Otherwise, it may allocate and copy existing bytes.
+    /// Does nothing if enough space is already available. Otherwise, may
+    /// discard consumed bytes, allocate, or copy data. More space than
+    /// requested may be reserved.
     ///
     /// # Examples
     ///
@@ -630,16 +634,15 @@ impl BytesBuf {
     /// Tries to make room for at least `additional` more bytes using existing
     /// storage.
     ///
-    /// Returns whether enough space is available after the attempt. Use
-    /// [`reserve`](Self::reserve) to allow allocation when more storage is needed.
+    /// Returns `true` if at least `additional` bytes of append space are
+    /// available, or `false` if the space could not be reclaimed. Use
+    /// [`reserve`](Self::reserve) to allow new byte storage when needed.
     ///
-    /// May discard consumed bytes even when it returns `false`.
+    /// May copy data or discard consumed bytes, even on failure. Call
+    /// [`compact`](Self::compact) first to reuse consumed space within the
+    /// current capacity. Retaining split results can prevent reclamation.
     ///
-    /// May copy existing bytes. Does not allocate new byte storage, although
-    /// discarding consumed bytes can itself allocate on large buffers.
-    /// Retaining split results can prevent reclamation. A failed attempt can
-    /// leave less reusable space; call [`compact`](Self::compact) first if
-    /// consumed space must remain available.
+    /// Does not allocate new byte storage, but is not allocation-free.
     ///
     /// # Examples
     ///
@@ -674,7 +677,11 @@ impl BytesBuf {
         // from copying the same large remainder on every reservation.
         // SAFETY: spare + consumed == capacity - remaining <= capacity.
         if additional <= self.spare() + self.consumed && self.consumed >= self.remaining {
-            self.compact();
+            if self.is_empty() {
+                self.clear();
+            } else {
+                self.compact();
+            }
             return true;
         }
 
@@ -713,6 +720,65 @@ impl BytesBuf {
         }
     }
 
+    /// Reads once into the current append space and returns the number of
+    /// bytes added. Does not compact or reserve storage.
+    ///
+    /// If no append space is available, the source receives an empty
+    /// destination, so a zero-byte result does not necessarily indicate EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns source errors, including [`io::ErrorKind::Interrupted`], without
+    /// retrying or adding bytes from the failed call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `read` reports more bytes than the destination can hold.
+    // Inline to optimize buffer access with the concrete Read implementation.
+    #[inline(always)]
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
+    pub fn read_from<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
+        // Stable Read requires initialized bytes; nightly can use spare
+        // capacity directly. Both paths commit input only on success.
+        #[cfg(feature = "nightly")]
+        {
+            self.read_with_uninit_buf(reader)
+        }
+        #[cfg(not(feature = "nightly"))]
+        {
+            self.read_with_init_buf(reader)
+        }
+    }
+
+    // Initialize only the missing tail before lending it to Read::read. Preserve
+    // prepared bytes for subsequent reads, including after an error or panic.
+    #[cfg(not(feature = "nightly"))]
+    #[inline(always)]
+    fn read_with_init_buf<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
+        self.try_init(0, self.spare());
+        // SAFETY: consumed + remaining <= buf.len() bounds filled and makes
+        // buf.len() - filled nonnegative.
+        let filled = self.filled();
+        let available = self.buf.len() - filled;
+        // SAFETY: consumed + remaining <= buf.len() by the buffer invariant.
+        // try_init initialized the entire append space, so filled..buf.len()
+        // is a valid initialized slice, exclusively borrowed through &mut self.
+        let dst = unsafe { self.buf.get_unchecked_mut(filled..) };
+        let nread = reader.read(dst)?;
+
+        // Read is a safe trait: reject an invalid count before it can expose
+        // bytes outside the destination or overflow the remaining count. Panic
+        // on this contract violation, matching the standard read_buf fallback.
+        assert!(
+            nread <= available,
+            "Read returned {nread} bytes for a buffer of {available} bytes"
+        );
+        // SAFETY: nread <= buf.len() - (consumed + remaining), so the updated
+        // count cannot overflow and consumed + remaining remains <= buf.len().
+        self.remaining += nread;
+        Ok(nread)
+    }
+
     /// Ensures at least `len` initialized bytes of append space.
     ///
     /// Fills newly initialized bytes with `val`, leaving already initialized
@@ -741,72 +807,9 @@ impl BytesBuf {
         }
     }
 
-    /// Reads from the source once, appends the data, and returns the number
-    /// of bytes added.
-    ///
-    /// Makes room as needed before reading. The reader always receives a
-    /// nonempty destination.
-    ///
-    /// # Errors
-    ///
-    /// Returns errors from the reader, including [`io::ErrorKind::Interrupted`],
-    /// without retrying or adding data from that call. Making room can still
-    /// discard previously consumed bytes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the required capacity exceeds `isize::MAX` bytes, the reader
-    /// panics, or `read` reports more bytes than the destination can hold.
-    // Inline to optimize buffer access with the concrete Read implementation.
-    #[inline(always)]
-    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
-    pub fn read_from<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
-        // Always supply space: an empty destination could return zero without
-        // reaching EOF. Reclamation or growth may change all the bounds below.
-        self.make_room();
-        #[cfg(feature = "nightly")]
-        {
-            self.write_uninit_buf(reader)
-        }
-        #[cfg(not(feature = "nightly"))]
-        {
-            self.write_init_buf(reader)
-        }
-    }
-
-    // The caller prepares append space with make_room. Initialize only the
-    // missing tail before lending it to Read::read; preserve prepared bytes
-    // for subsequent reads, including after an error or panic.
-    #[cfg(not(feature = "nightly"))]
-    #[inline(always)]
-    fn write_init_buf<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
-        self.try_init(0, self.spare());
-        // SAFETY: consumed + remaining <= buf.len() bounds filled and makes
-        // buf.len() - filled nonnegative.
-        let filled = self.filled();
-        let available = self.buf.len() - filled;
-        // SAFETY: consumed + remaining <= buf.len() by the buffer invariant.
-        // try_init initialized the entire append space, so filled..buf.len()
-        // is a valid initialized slice, exclusively borrowed through &mut self.
-        let dst = unsafe { self.buf.get_unchecked_mut(filled..) };
-        let nread = reader.read(dst)?;
-
-        // Read is a safe trait: reject an invalid count before it can expose
-        // bytes outside the destination or overflow the remaining count. Panic
-        // on this contract violation, matching the standard read_buf fallback.
-        assert!(
-            nread <= available,
-            "Read returned {nread} bytes for a buffer of {available} bytes"
-        );
-        // SAFETY: nread <= buf.len() - (consumed + remaining), so the updated
-        // count cannot overflow and consumed + remaining remains <= buf.len().
-        self.remaining += nread;
-        Ok(nread)
-    }
-
     #[cfg(feature = "nightly")]
     #[inline(always)]
-    fn write_uninit_buf<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
+    fn read_with_uninit_buf<R: ?Sized + Read>(&mut self, reader: &mut R) -> io::Result<usize> {
         let capacity = self.buf.capacity();
         // SAFETY: consumed + remaining <= buf.len() <= capacity.
         let filled = self.filled();
@@ -861,94 +864,12 @@ impl BytesBuf {
         Ok(nread)
     }
 
-    // Prepare append space for one read, growing for long frames or recovering
-    // space for another batch. read_from exposes the resulting tail to Read.
-    #[inline]
-    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "BytesBuf"))]
-    fn make_room(&mut self) {
-        if self.is_empty() {
-            // All input was consumed; resetting the counts recovers that space
-            // without copying data or changing the initialized length.
-            self.clear();
-        }
-
-        // Target half the recorded size as append space. Splitting can shrink
-        // the current view without lowering this target. This is a reservation
-        // threshold, not a prediction of how many bytes Read will return; even
-        // a small shortfall can trigger reserve. Zero-capacity buffers request
-        // one byte.
-        let min_spare = self.buffer_size.div_ceil(2).max(1);
-
-        // Keep the current view and initialized tail when they supply the
-        // batch.
-        if min_spare <= self.spare() {
-            return;
-        }
-
-        // Frame boundaries need not align with the end of the buffer. After
-        // earlier frames are consumed, an incomplete frame can remain at the
-        // tail. Compaction makes room to append more input while keeping that
-        // frame contiguous.
-        // Keep buf.len() unchanged to retain initialized spare space. Only
-        // move when the consumed prefix is at least as large as the data kept
-        // and reclaiming it supplies the next read batch.
-        // SAFETY: spare + consumed == capacity - remaining <= capacity.
-        if min_spare <= self.spare() + self.consumed && self.consumed >= self.remaining {
-            // SAFETY: consumed + remaining <= buf.len() bounds the source end
-            // without overflow; copy_within permits overlapping ranges.
-            self.buf
-                .copy_within(self.consumed..(self.consumed + self.remaining), 0);
-            self.consumed = 0;
-            return;
-        }
-
-        // Exclude consumed bytes before asking BytesMut to reclaim released
-        // split space or allocate.
-        if self.consumed != 0 {
-            self.buf.advance(self.consumed);
-            self.consumed = 0;
-        }
-
-        // Exclude the spare tail from BytesMut's data length before reserving.
-        // Counting it as data would overstate the amount to retain and copy,
-        // potentially forcing allocation when released space could be reused.
-        // This also discards initialization tracking for the tail.
-        //
-        // SAFETY: consumed bytes have been removed, so 0..remaining contains the
-        // initialized data. remaining <= buf.len() <= buf.capacity(), making
-        // this a length reduction that exposes no new bytes.
-        debug_assert_eq!(self.consumed, 0);
-        unsafe { self.buf.set_len(self.remaining) };
-
-        // Double the recorded capacity for a long frame. Otherwise, ask only
-        // for the normal batch so BytesMut can reclaim released split space
-        // without growing the allocation.
-        let additional = if self.remaining > min_spare {
-            let cap = self.buffer_size.saturating_mul(2).min(isize::MAX as usize);
-            // SAFETY: buffer_size tracks at least the current capacity, and
-            // BytesMut's length is at most isize::MAX. Both bounds used to
-            // form cap are therefore >= buf.len(), preventing underflow.
-            // A full maximum-sized buffer must fail reservation instead of
-            // supplying an empty destination that could be mistaken for EOF.
-            (cap - self.buf.len()).max(1)
-        } else {
-            min_spare
-        };
-        self.buf.reserve(additional);
-        // Record reservation results without lowering the size after a split.
-        // A larger returned capacity also raises future half-size batch
-        // requests.
-        self.buffer_size = self.buffer_size.max(self.buf.capacity());
-    }
-
     /// Splits the bytes at `at`, returning the first part.
     ///
     /// Returns the first `at` bytes as a [`BytesMut`], leaving the rest in
     /// the buffer.
     ///
-    /// May allocate, but does not copy the bytes. Both parts can be modified
-    /// independently. The returned bytes remain valid after the buffer is
-    /// dropped.
+    /// May allocate, but does not copy the bytes.
     ///
     /// # Examples
     ///
@@ -999,9 +920,7 @@ impl BytesBuf {
     /// Keeps the first `at` bytes in the buffer and returns the rest as a
     /// [`BytesMut`].
     ///
-    /// May allocate, but does not copy the bytes. Both parts can be modified
-    /// independently. The returned bytes remain valid after the buffer is
-    /// dropped.
+    /// May allocate, but does not copy the bytes.
     ///
     /// # Examples
     ///
@@ -1180,10 +1099,7 @@ impl Buf for BytesBuf {
 
     /// Returns the first `len` bytes as [`Bytes`] and removes them from the buffer.
     ///
-    /// The buffer keeps the bytes from `len` onwards. May allocate, but does
-    /// not copy the bytes. The result remains valid after the buffer is
-    /// dropped. Passing zero returns an empty result and leaves the buffer
-    /// unchanged.
+    /// May allocate, but does not copy the bytes.
     ///
     /// # Examples
     ///
@@ -1214,63 +1130,14 @@ impl Buf for BytesBuf {
 #[cfg(test)]
 mod test {
     use std::io::{self, Read};
-    use std::mem::{self, MaybeUninit};
+    use std::mem::MaybeUninit;
     use std::ops::Bound::{Excluded, Included, Unbounded};
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::ptr;
 
     use bytes::{Buf, BytesMut};
 
     use super::BytesBuf;
     use crate::test::allocations;
-
-    impl BytesBuf {
-        // Initialized bytes after the remaining data, available for the next read.
-        #[inline]
-        fn spare_len(&self) -> usize {
-            // SAFETY: consumed + remaining <= buf.len(), so both subtractions
-            // stay within the initialized length.
-            self.buf.len() - self.consumed - self.remaining
-        }
-
-        /// Copies remaining bytes into new storage with room for `additional` more
-        /// bytes and returns the previous storage.
-        ///
-        /// The returned bytes include consumed bytes and initialized spare space.
-        /// Consumed bytes are discarded from the buffer.
-        ///
-        /// # Panics
-        ///
-        /// Panics if the required capacity exceeds `isize::MAX` bytes.
-        fn allocate(&mut self, additional: usize) -> BytesMut {
-            let len = self.remaining();
-            let capacity = len
-                .checked_add(additional)
-                .expect("buffer capacity overflow");
-            let mut allocated = BytesMut::with_capacity(capacity);
-            // SAFETY: capacity is at least len, and buffer() contains len
-            // initialized bytes. For nonzero len, the new allocation is disjoint
-            // from the still live source. The copy initializes the new length.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.buffer().as_ptr(),
-                    allocated.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-                    len,
-                );
-                allocated.set_len(len);
-            }
-            self.consumed = 0;
-            self.remaining = len;
-            self.buffer_size = self.buffer_size.max(allocated.capacity());
-            mem::replace(&mut self.buf, allocated)
-        }
-    }
-
-    fn segments(buffer: &BytesBuf) -> [usize; 3] {
-        let parts = [buffer.consumed(), buffer.remaining(), buffer.spare()];
-        assert_eq!(parts.iter().sum::<usize>(), buffer.capacity());
-        parts
-    }
 
     #[test]
     fn try_with_capacity_supports_empty_storage_and_reports_oversized_requests() {
@@ -1291,155 +1158,6 @@ mod test {
     }
 
     #[test]
-    fn make_room_prepares_zero_capacity_and_grows_full_buffers() {
-        let mut buffer = BytesBuf::new();
-        buffer.make_room();
-        assert!(buffer.spare() > 0);
-        assert_eq!(buffer.spare_len(), 0);
-        for _ in 0..3 {
-            let data = vec![b'x'; buffer.capacity()];
-            buffer.clear();
-            buffer.extend_from_slice(&data);
-            buffer.make_room();
-            assert!(buffer.spare() >= data.len());
-            assert_eq!(buffer.buffer(), data);
-            assert_eq!(buffer.spare(), buffer.capacity() - data.len());
-            assert_eq!(buffer.spare_len(), 0);
-        }
-    }
-
-    #[test]
-    fn make_room_reuses_consumed_space_after_splitting() {
-        let mut buffer = BytesBuf::with_capacity(8);
-        buffer.extend_from_slice(b"abcdefgh");
-        let address = buffer.buf.as_ptr();
-        buffer.consume(4);
-        buffer.make_room();
-        assert_eq!(buffer.buf.as_ptr(), address);
-        assert_eq!(buffer.buffer(), b"efgh");
-        assert_eq!(buffer.spare(), 4);
-
-        let retained = buffer.split_to(4);
-        buffer.make_room();
-        assert_eq!(buffer.capacity(), 4);
-        buffer.extend_from_slice(b"ijkl");
-        buffer.consume(4);
-        buffer.make_room();
-        assert_eq!(buffer.capacity(), 4);
-        assert_eq!(buffer.spare(), 4);
-        assert_eq!(&retained[..], b"efgh");
-    }
-
-    #[test]
-    fn make_room_recovers_released_split_space() {
-        let mut buffer = BytesBuf::with_capacity(64);
-        buffer.extend_from_slice(&[b'x'; 64]);
-        let address = buffer.buf.as_ptr();
-        drop(buffer.split_off(8));
-        assert_eq!(buffer.capacity(), 8);
-        buffer.make_room();
-        assert_eq!(buffer.buf.as_ptr(), address);
-        assert_eq!(buffer.buffer(), &[b'x'; 8]);
-        assert!(buffer.spare() >= 8);
-    }
-
-    #[test]
-    fn read_from_refills_shared_views_with_short_or_exhausted_tails() {
-        for (filled, split) in [(64, 32), (63, 32), (64, 56)] {
-            let mut buffer = BytesBuf::with_capacity(64);
-            buffer.extend_from_slice(&vec![b'x'; filled]);
-            let retained = buffer.split_to(split);
-            let mut source = &[b'y'; 32][..];
-            assert_eq!(buffer.read_from(&mut source).unwrap(), 32);
-            assert!(source.is_empty());
-            assert_eq!(
-                &buffer.buffer()[..filled - split],
-                vec![b'x'; filled - split]
-            );
-            assert_eq!(&buffer.buffer()[filled - split..], &[b'y'; 32]);
-            assert_eq!(&retained[..], vec![b'x'; split]);
-        }
-    }
-
-    #[test]
-    fn make_room_doubles_the_remaining_shared_view() {
-        let data: Vec<_> = (0..64).collect();
-        for filled in [63, 64] {
-            for (split, consumed) in [(24, 24), (32, 16), (32, 24), (40, 16)] {
-                let mut buffer = BytesBuf::with_capacity(64);
-                buffer.extend_from_slice(&data[..filled]);
-                let retained = buffer.split_to(split);
-                buffer.consume(consumed);
-                let capacity = buffer.capacity() - consumed;
-
-                let (_, count) = allocations(|| {
-                    buffer.make_room();
-                    buffer.make_room();
-                });
-                assert_eq!(count, 1);
-                assert!(buffer.capacity() >= capacity * 2);
-                assert_eq!(buffer.buffer_size, 64);
-                assert!(buffer.spare() >= capacity);
-                assert_eq!(buffer.buffer(), &data[split + consumed..filled]);
-                assert_eq!(&retained[..], &data[..split]);
-            }
-        }
-    }
-
-    #[test]
-    fn make_room_grows_when_a_released_suffix_cannot_supply_a_read_batch() {
-        let mut buffer = BytesBuf::with_capacity(64);
-        buffer.extend_from_slice(&[b'x'; 64]);
-        let retained = buffer.split_to(48);
-        buffer.reserve(24);
-        buffer.extend_from_slice(&[b'y'; 8]);
-        assert_eq!(buffer.capacity(), 40);
-        assert_eq!(buffer.buffer_size, 64);
-
-        let mut suffix = buffer.split_off(24);
-        suffix.spare_capacity_mut().fill(MaybeUninit::uninit());
-        drop(suffix);
-        let (_, count) = allocations(|| {
-            buffer.make_room();
-            buffer.make_room();
-        });
-        assert_eq!(count, 1);
-        assert!(buffer.capacity() >= 56);
-        assert_eq!(buffer.buffer_size, buffer.capacity());
-        assert!(buffer.spare() >= 32);
-        assert_eq!(buffer.spare_len(), 0);
-        assert_eq!(&buffer.buffer()[..16], &[b'x'; 16]);
-        assert_eq!(&buffer.buffer()[16..], &[b'y'; 8]);
-        assert_eq!(&retained[..], &[b'x'; 48]);
-    }
-
-    #[test]
-    fn acquired_storage_sets_the_refill_size_after_splitting() {
-        for requested in [8, 128] {
-            for allocate in [false, true] {
-                let mut buffer = BytesBuf::new();
-                if allocate {
-                    drop(buffer.allocate(requested));
-                } else {
-                    buffer.reserve(requested);
-                }
-                let capacity = buffer.capacity();
-                buffer.extend_from_slice(&vec![b'x'; capacity - 1 - buffer.remaining()]);
-                let retained = buffer.split_to(buffer.remaining());
-                assert_eq!(buffer.capacity(), 1);
-                let batch = vec![b'y'; capacity.div_ceil(2)];
-                assert_eq!(
-                    buffer.read_from(&mut batch.as_slice()).unwrap(),
-                    batch.len()
-                );
-                assert_eq!(buffer.buffer_size, capacity);
-                assert_eq!(buffer.buffer(), batch);
-                assert_eq!(&retained[..], vec![b'x'; capacity - 1]);
-            }
-        }
-    }
-
-    #[test]
     fn read_from_refills_space_released_by_a_modified_split() {
         let mut buffer = BytesBuf::with_capacity(64);
         buffer.extend_from_slice(&[b'x'; 64]);
@@ -1449,7 +1167,7 @@ mod test {
         // bytes cannot be assumed initialized after reclamation.
         prefix.spare_capacity_mut()[..32].fill(MaybeUninit::uninit());
         drop(prefix);
-        buffer.make_room();
+        buffer.reserve(32);
         assert_eq!(buffer.buffer(), &[b'x'; 32]);
         assert_eq!(buffer.spare(), 32);
         assert_eq!(buffer.read_from(&mut &b"yy"[..]).unwrap(), 2);
@@ -1457,10 +1175,10 @@ mod test {
         assert_eq!(&buffer.buffer()[32..], b"yy");
         if cfg!(feature = "nightly") {
             assert_eq!(buffer.buf.len(), 34);
-            assert_eq!(buffer.spare_len(), 0);
+            assert_eq!(buffer.buf.len() - buffer.filled(), 0);
         } else {
             assert_eq!(buffer.buf.len(), buffer.capacity());
-            assert_eq!(buffer.spare_len(), buffer.spare());
+            assert_eq!(buffer.buf.len() - buffer.filled(), buffer.spare());
         }
     }
 
@@ -1468,26 +1186,51 @@ mod test {
     fn segments_exclude_space_transferred_by_splitting() {
         let mut buffer = BytesBuf::with_capacity(32);
         buffer.extend_from_slice(b"abcdefghijkl");
-        assert_eq!(segments(&buffer), [0, 12, 20]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [0, 12, 20]
+        );
         buffer.consume(2);
-        assert_eq!(segments(&buffer), [2, 10, 20]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [2, 10, 20]
+        );
         let item = buffer.split_bytes(1..4, 1);
         assert_eq!(&item[..], b"def");
-        assert_eq!(segments(&buffer), [1, 5, 20]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [1, 5, 20]
+        );
         drop(item);
-        assert_eq!(segments(&buffer), [1, 5, 20]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [1, 5, 20]
+        );
         buffer.advance(2);
-        assert_eq!(segments(&buffer), [3, 3, 20]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [3, 3, 20]
+        );
         let suffix = buffer.split_off(1);
         assert_eq!(&suffix[..], b"kl");
-        assert_eq!(segments(&buffer), [3, 1, 0]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [3, 1, 0]
+        );
         buffer.reserve(0);
-        assert_eq!(segments(&buffer), [3, 1, 0]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [3, 1, 0]
+        );
         buffer.compact();
-        assert_eq!(segments(&buffer), [0, 1, 3]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [0, 1, 3]
+        );
         assert_eq!(buffer.buffer(), b"j");
-        drop(buffer.allocate(8));
-        assert_eq!(segments(&buffer), [0, 1, 8]);
+        buffer.reserve(8);
+        assert_eq!(buffer.buffer(), b"j");
+        assert!(buffer.spare() >= 8);
         assert_eq!(&suffix[..], b"kl");
     }
 
@@ -1514,9 +1257,15 @@ mod test {
             buffer.extend_from_slice(&[0x41; 8]);
             let suffix = buffer.split_off(8);
             let address = buffer.buf.as_ptr();
-            assert_eq!(segments(&buffer), [0, 8, 0]);
+            assert_eq!(
+                [buffer.consumed(), buffer.remaining(), buffer.spare()],
+                [0, 8, 0]
+            );
             assert!(!buffer.try_reclaim(1));
-            assert_eq!(segments(&buffer), [0, 8, 0]);
+            assert_eq!(
+                [buffer.consumed(), buffer.remaining(), buffer.spare()],
+                [0, 8, 0]
+            );
             drop(suffix);
             for additional in [1, 8, 32, 92] {
                 if reserve {
@@ -1528,10 +1277,13 @@ mod test {
                 assert!(buffer.capacity() >= 8 + additional);
                 assert_eq!(buffer.capacity(), buffer.remaining() + buffer.spare());
                 assert!(buffer.spare() >= additional);
-                let parts = segments(&buffer);
+                let parts = [buffer.consumed(), buffer.remaining(), buffer.spare()];
                 buffer.reserve(0);
                 assert!(buffer.try_reclaim(0));
-                assert_eq!(segments(&buffer), parts);
+                assert_eq!(
+                    [buffer.consumed(), buffer.remaining(), buffer.spare()],
+                    parts
+                );
             }
             assert_eq!(buffer.buffer(), &[0x41; 8]);
         }
@@ -1549,13 +1301,14 @@ mod test {
         drop(item);
         assert!(buffer.try_reclaim(56));
         assert_eq!(buffer.buf.as_ptr(), address);
-        assert_eq!(segments(&buffer), [0, 8, 56]);
+        assert_eq!(
+            [buffer.consumed(), buffer.remaining(), buffer.spare()],
+            [0, 8, 56]
+        );
     }
 
     #[test]
     fn split_bytes_selects_without_copying_and_consumes_the_extra_prefix() {
-        use std::ops::Bound::{Excluded, Included};
-
         for initialized in [false, true] {
             let mut buffer = BytesBuf::with_capacity(32);
             if initialized {
@@ -1566,13 +1319,13 @@ mod test {
             buffer.extend_from_slice(b"old:abcdefgh");
             buffer.consume(4);
             let address = buffer.buffer().as_ptr();
-            let initialized_spare = buffer.spare_len();
+            let initialized_spare = buffer.buf.len() - buffer.filled();
 
             let bytes = buffer.split_bytes((Excluded(0), Included(3)), 2);
             assert_eq!(&bytes[..], b"bcd");
             assert_eq!(bytes.as_ptr(), address.wrapping_add(1));
             assert_eq!(buffer.buffer(), b"gh");
-            assert_eq!(buffer.spare_len(), initialized_spare);
+            assert_eq!(buffer.buf.len() - buffer.filled(), initialized_spare);
 
             buffer.clear();
             buffer.extend_from_slice(&[b'!'; 128]);
@@ -1583,8 +1336,6 @@ mod test {
 
     #[test]
     fn extraction_handles_empty_full_and_invalid_ranges() {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-
         assert!(BytesBuf::new().split_bytes(.., 0).is_empty());
         assert!(BytesBuf::new().take_view(.., None).is_empty());
         let mut buffer = BytesBuf::new();
@@ -1597,6 +1348,9 @@ mod test {
         for (range, addition, consume) in [
             ((Included(3), Excluded(2)), 0, None),
             ((Unbounded, Excluded(7)), 0, None),
+            ((Unbounded, Excluded(7)), 0, Some(1)),
+            ((Unbounded, Unbounded), 1, Some(7)),
+            ((Unbounded, Included(6)), 0, Some(1)),
             ((Excluded(usize::MAX), Unbounded), 0, None),
             ((Unbounded, Included(usize::MAX)), 0, None),
             ((Unbounded, Excluded(2)), 5, Some(7)),
@@ -1604,7 +1358,9 @@ mod test {
             ((Unbounded, Excluded(2)), usize::MAX - 1, Some(usize::MAX)),
         ] {
             let mut buffer = BytesBuf::new();
-            buffer.extend_from_slice(b"abcdef");
+            buffer.extend_from_slice(b"old:abcdef");
+            buffer.consume(4);
+            buffer.try_init(0xa5, buffer.spare());
             let address = buffer.buffer().as_ptr();
             let state = (
                 buffer.consumed,
@@ -1612,13 +1368,19 @@ mod test {
                 buffer.buf.len(),
                 buffer.capacity(),
             );
-            for borrowed in [true, false] {
+            for extraction in 0..3 {
                 assert!(
                     catch_unwind(AssertUnwindSafe(|| {
-                        if borrowed {
-                            buffer.take_view(range, consume);
-                        } else {
-                            buffer.split_bytes(range, addition);
+                        match extraction {
+                            0 => {
+                                buffer.take_view(range, consume);
+                            }
+                            1 => {
+                                buffer.take_bytes(range, consume);
+                            }
+                            _ => {
+                                buffer.split_bytes(range, addition);
+                            }
                         }
                     }))
                     .is_err()
@@ -1651,14 +1413,14 @@ mod test {
                 buffer.extend_from_slice(b"abcdefgh");
                 buffer.consume(2);
                 let address = buffer.buffer().as_ptr();
-                let initialized_spare = buffer.spare_len();
+                let initialized_spare = buffer.buf.len() - buffer.filled();
 
                 let bytes = buffer.copy_to_bytes(count);
                 assert_eq!(bytes.as_ptr(), address, "extraction must not copy input");
                 assert_eq!(&bytes[..], &b"cdefgh"[..count]);
                 assert_eq!(buffer.buffer(), &b"cdefgh"[count..]);
                 assert_eq!(buffer.consumed(), 0);
-                assert_eq!(buffer.spare_len(), initialized_spare);
+                assert_eq!(buffer.buf.len() - buffer.filled(), initialized_spare);
 
                 // A retained view must survive both reuse and growth of the
                 // owner.
@@ -1712,7 +1474,7 @@ mod test {
         assert!(slab.try_reclaim(8192));
         assert!(slab.buffer().is_empty());
         assert!(slab.buf.is_empty());
-        assert_eq!(slab.spare_len(), 0);
+        assert_eq!(slab.buf.len() - slab.filled(), 0);
         assert_eq!(slab.spare(), 8192);
         assert_eq!(slab.capacity(), 8192);
         slab.extend_from_slice(b"next");
@@ -1752,12 +1514,12 @@ mod test {
         assert_eq!(buffer.remaining(), 2);
         buffer.reserve(16);
         assert_eq!(buffer.buf.len(), 2);
-        assert_eq!(buffer.spare_len(), 0);
+        assert_eq!(buffer.buf.len() - buffer.filled(), 0);
         assert!(buffer.spare() >= 16);
         buffer.try_init(0, 6);
-        assert_eq!(buffer.spare_len(), 6);
+        assert_eq!(buffer.buf.len() - buffer.filled(), 6);
         buffer.buf[buffer.consumed + buffer.remaining..].copy_from_slice(b"cdefgh");
-        assert_eq!(buffer.spare_len(), 6);
+        assert_eq!(buffer.buf.len() - buffer.filled(), 6);
         let spare = buffer.buf.spare_capacity_mut();
         // Safe callers may leave these bytes uninitialized. Neither
         // remaining data nor the initialized tail may expose them.
@@ -1777,10 +1539,10 @@ mod test {
         assert_eq!(Buf::remaining(&buffer), 8);
         if cfg!(feature = "nightly") {
             assert_eq!(buffer.buf.len(), 11);
-            assert_eq!(buffer.spare_len(), 0);
+            assert_eq!(buffer.buf.len() - buffer.filled(), 0);
         } else {
             assert_eq!(buffer.buf.len(), buffer.capacity());
-            assert_eq!(buffer.spare_len(), buffer.spare());
+            assert_eq!(buffer.buf.len() - buffer.filled(), buffer.spare());
         }
     }
 
@@ -1835,7 +1597,7 @@ mod test {
             assert_eq!(buffer.buffer().as_ptr(), address);
             assert_eq!(buffer.buffer(), b"cdef");
             assert_eq!(buffer.buf.len(), 4);
-            assert_eq!(buffer.spare_len(), 0);
+            assert_eq!(buffer.buf.len() - buffer.filled(), 0);
             assert!(buffer.buffer_size >= buffer.capacity());
             buffer.extend_from_slice(b"gh");
             assert_eq!(buffer.buffer(), b"cdefgh");
@@ -1955,7 +1717,7 @@ mod test {
         assert_eq!(buffer.buffer().as_ptr(), address);
         assert_eq!(buffer.capacity(), 16);
         assert_eq!(buffer.spare(), 9);
-        assert_eq!(buffer.spare_len(), 0);
+        assert_eq!(buffer.buf.len() - buffer.filled(), 0);
         buffer.try_init(0xa5, 9);
         assert_eq!(
             &buffer.buf[buffer.consumed + buffer.remaining..],
@@ -1979,7 +1741,7 @@ mod test {
                 assert_eq!(buffer.buffer(), b"cdef");
                 assert_eq!(buffer.consumed(), 0);
                 assert_eq!(buffer.buf.len(), 4);
-                assert_eq!(buffer.spare_len(), 0);
+                assert_eq!(buffer.buf.len() - buffer.filled(), 0);
                 assert!(buffer.buffer_size >= buffer.capacity());
                 buffer.extend_from_slice(b"gh");
                 assert_eq!(buffer.buffer(), b"cdefgh");
@@ -2043,12 +1805,12 @@ mod test {
                 assert_eq!((buffer.consumed() + buffer.remaining()), 3);
                 assert_eq!(buffer.capacity(), 8);
                 assert_eq!(&buffer.buf[buffer.consumed + buffer.remaining..], b"defXY");
-                assert_eq!(buffer.spare_len(), 5);
+                assert_eq!(buffer.buf.len() - buffer.filled(), 5);
             } else {
                 assert_eq!(buffer.consumed(), 0);
                 assert_eq!((buffer.consumed() + buffer.remaining()), 3);
                 assert_eq!(buffer.buf.len(), 3);
-                assert_eq!(buffer.spare_len(), 0);
+                assert_eq!(buffer.buf.len() - buffer.filled(), 0);
             }
             buffer.extend_from_slice(b"gh");
             assert_eq!(buffer.buffer(), b"defgh");
@@ -2057,7 +1819,7 @@ mod test {
 
     #[cfg(not(feature = "nightly"))]
     #[test]
-    fn write_init_buf_initializes_only_missing_space_and_reuses_it() {
+    fn read_with_init_buf_initializes_only_missing_space_and_reuses_it() {
         struct Inspect<'a>(&'a [u8], &'a [u8]);
         impl Read for Inspect<'_> {
             fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -2065,109 +1827,42 @@ mod test {
                 dst[..self.1.len()].copy_from_slice(self.1);
                 Ok(self.1.len())
             }
-
-            #[cfg(feature = "nightly")]
-            fn read_buf(&mut self, _: io::BorrowedCursor<'_, u8>) -> io::Result<()> {
-                panic!("the initialized path must use Read::read");
-            }
         }
 
         let mut buffer = BytesBuf::with_capacity(8);
         buffer.extend_from_slice(b"ab");
         buffer.try_init(b'x', 2);
-        buffer.make_room();
         let (result, count) =
-            allocations(|| buffer.write_init_buf(&mut Inspect(b"xx\0\0\0\0", b"cd")));
+            allocations(|| buffer.read_with_init_buf(&mut Inspect(b"xx\0\0\0\0", b"cd")));
         assert_eq!(result.unwrap(), 2);
         assert_eq!(count, 0);
         assert_eq!(buffer.buffer(), b"abcd");
-        assert_eq!(buffer.spare_len(), buffer.spare());
-        buffer.make_room();
+        assert_eq!(buffer.buf.len() - buffer.filled(), buffer.spare());
         assert_eq!(
             buffer
-                .write_init_buf(&mut Inspect(b"\0\0\0\0", b"ef"))
+                .read_with_init_buf(&mut Inspect(b"\0\0\0\0", b"ef"))
                 .unwrap(),
             2
         );
         buffer.consume(6);
-        buffer.make_room();
+        buffer.compact();
         assert_eq!(
             buffer
-                .write_init_buf(&mut Inspect(b"abcdef\0\0", b"next"))
+                .read_with_init_buf(&mut Inspect(b"abcdef\0\0", b"next"))
                 .unwrap(),
             4
         );
         assert_eq!(buffer.buffer(), b"next");
 
         let mut empty = BytesBuf::new();
-        empty.make_room();
-        assert_eq!(empty.write_init_buf(&mut &b"x"[..]).unwrap(), 1);
+        empty.as_buffer().reserve(1);
+        assert_eq!(empty.read_with_init_buf(&mut &b"x"[..]).unwrap(), 1);
         assert_eq!(empty.buffer(), b"x");
     }
 
     #[cfg(not(feature = "nightly"))]
     #[test]
-    fn write_init_buf_commits_only_valid_successful_reads() {
-        struct Source {
-            outcome: usize,
-            calls: usize,
-        }
-        impl Read for Source {
-            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-                self.calls += 1;
-                assert!(dst.len() >= 2);
-                // Also inspect the complete destination so Miri checks that
-                // every byte lent to an arbitrary Read is initialized.
-                std::hint::black_box(dst.iter().fold(0u8, |sum, &byte| sum ^ byte));
-                dst[..2].fill(0xa5);
-                match self.outcome {
-                    0 => Ok(0),
-                    1 => Ok(2),
-                    2 => Err(io::ErrorKind::Interrupted.into()),
-                    3 => Ok(dst.len() + 1),
-                    4 => Ok(usize::MAX),
-                    _ => panic!("source panicked after writing"),
-                }
-            }
-        }
-
-        for (capacity, filled, consumed, split) in [(16, 6, 4, 0), (64, 40, 0, 0), (64, 48, 0, 8)] {
-            for outcome in 0..6 {
-                let mut buffer = BytesBuf::with_capacity(capacity);
-                buffer.extend_from_slice(&vec![0x55; filled]);
-                let retained = buffer.split_to(split);
-                buffer.consume(consumed);
-                buffer.make_room();
-                let mut expected = vec![0x55; filled - split - consumed];
-                let mut source = Source { outcome, calls: 0 };
-                let result = catch_unwind(AssertUnwindSafe(|| buffer.write_init_buf(&mut source)));
-                assert_eq!(source.calls, 1);
-                match outcome {
-                    0 => assert_eq!(result.unwrap().unwrap(), 0),
-                    1 => {
-                        assert_eq!(result.unwrap().unwrap(), 2);
-                        expected.extend_from_slice(&[0xa5; 2]);
-                    }
-                    2 => assert_eq!(
-                        result.unwrap().unwrap_err().kind(),
-                        io::ErrorKind::Interrupted
-                    ),
-                    _ => assert!(result.is_err()),
-                }
-                assert_eq!(buffer.buffer(), expected);
-                assert_eq!(buffer.spare_len(), buffer.spare());
-                buffer.make_room();
-                assert_eq!(buffer.write_init_buf(&mut &b"!"[..]).unwrap(), 1);
-                expected.push(b'!');
-                assert_eq!(buffer.buffer(), expected);
-                assert_eq!(&retained[..], vec![0x55; split]);
-            }
-        }
-    }
-
-    #[cfg(not(feature = "nightly"))]
-    #[test]
-    fn write_init_buf_initializes_reclaimed_split_space() {
+    fn read_with_init_buf_initializes_reclaimed_split_space() {
         struct Inspect;
         impl Read for Inspect {
             fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -2182,21 +1877,27 @@ mod test {
         prefix.clear();
         prefix.spare_capacity_mut()[..32].fill(MaybeUninit::uninit());
         drop(prefix);
-        buffer.make_room();
-        assert_eq!(buffer.write_init_buf(&mut Inspect).unwrap(), 2);
+        buffer.reserve(32);
+        assert_eq!(buffer.read_with_init_buf(&mut Inspect).unwrap(), 2);
         assert_eq!(&buffer.buffer()[..32], &[b'x'; 32]);
         assert_eq!(&buffer.buffer()[32..], b"yy");
-        assert_eq!(buffer.spare_len(), buffer.spare());
+        assert_eq!(buffer.buf.len() - buffer.filled(), buffer.spare());
     }
 
     #[test]
     fn read_from_commits_only_successful_reads_and_allows_retry() {
-        struct Source(usize);
+        struct Source {
+            outcome: usize,
+            calls: usize,
+        }
         impl Read for Source {
             fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
                 assert!(dst.len() >= 2);
+                // Miri checks every byte lent to an arbitrary Read implementation.
+                std::hint::black_box(dst.iter().fold(0u8, |sum, &byte| sum ^ byte));
                 dst[..2].fill(0xa5);
-                match self.0 {
+                match self.outcome {
                     0 => Ok(0),
                     1 => Ok(2),
                     2 => Err(io::ErrorKind::Interrupted.into()),
@@ -2206,8 +1907,7 @@ mod test {
                 }
             }
         }
-        // Initialized and uninitialized tails, growth, and growth while an
-        // owned prefix remains alive.
+        // Initialized and uninitialized tails, consumed data, and a retained split.
         for (capacity, filled, consumed, split, initialized) in [
             (16, 6, 4, 0, false),
             (16, 6, 4, 0, true),
@@ -2223,8 +1923,9 @@ mod test {
                     buffer.try_init(0, buffer.spare());
                 }
                 let mut expected = vec![0x55; filled - split - consumed];
-                let mut source = Source(outcome);
+                let mut source = Source { outcome, calls: 0 };
                 let result = catch_unwind(AssertUnwindSafe(|| buffer.read_from(&mut source)));
+                assert_eq!(source.calls, 1);
                 match outcome {
                     0 => assert_eq!(result.unwrap().unwrap(), 0),
                     1 => {
@@ -2241,9 +1942,9 @@ mod test {
                 }
                 assert_eq!(buffer.buffer(), expected);
                 if !cfg!(feature = "nightly") || initialized || outcome < 3 {
-                    assert_eq!(buffer.spare_len(), buffer.spare());
+                    assert_eq!(buffer.buf.len() - buffer.filled(), buffer.spare());
                 } else {
-                    assert_eq!(buffer.spare_len(), 0);
+                    assert_eq!(buffer.buf.len() - buffer.filled(), 0);
                 }
                 assert_eq!(buffer.read_from(&mut &b"!"[..]).unwrap(), 1);
                 expected.push(b'!');
@@ -2252,6 +1953,45 @@ mod test {
                 assert_eq!(buffer.buffer(), expected);
                 assert_eq!(&retained[..], vec![0x55; split]);
             }
+        }
+    }
+
+    #[test]
+    fn read_from_uses_only_current_spare_space() {
+        struct Source {
+            expected: usize,
+            calls: usize,
+        }
+        impl Read for Source {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                assert_eq!(dst.len(), self.expected);
+                dst.fill(b'y');
+                Ok(dst.len())
+            }
+        }
+
+        for (capacity, filled, consumed) in [(0, 0, 0), (8, 7, 6), (8, 8, 0), (8, 8, 8)] {
+            let mut buffer = BytesBuf::with_capacity(capacity);
+            buffer.extend_from_slice(&vec![b'x'; filled]);
+            buffer.consume(consumed);
+            let address = buffer.buf.as_ptr();
+            let mut source = Source {
+                expected: capacity - filled,
+                calls: 0,
+            };
+            let (read, count) = allocations(|| buffer.read_from(&mut source).unwrap());
+            assert_eq!(read, capacity - filled);
+            assert_eq!(count, 0);
+            assert_eq!(source.calls, 1);
+            assert_eq!(buffer.consumed(), consumed);
+            assert_eq!(buffer.capacity(), capacity);
+            assert_eq!(buffer.buf.as_ptr(), address);
+            assert_eq!(
+                &buffer.buffer()[..filled - consumed],
+                vec![b'x'; filled - consumed]
+            );
+            assert_eq!(&buffer.buffer()[filled - consumed..], vec![b'y'; read]);
         }
     }
 
@@ -2275,8 +2015,9 @@ mod test {
         assert_eq!(buffer.buffer(), b"abcdef");
         assert_eq!(buffer.capacity(), 8);
         assert_eq!(buffer.buf.len(), 8);
-        assert_eq!(buffer.spare_len(), 2);
+        assert_eq!(buffer.buf.len() - buffer.filled(), 2);
         buffer.consume(6);
+        buffer.compact();
         assert_eq!(
             buffer
                 .read_from(&mut Inspect(b"abcdefxx", b"next"))
@@ -2321,58 +2062,12 @@ mod test {
             }
             let expected: &[u8] = if outcome == 1 { b"abcd" } else { b"ab" };
             assert_eq!(buffer.buffer(), expected);
-            assert_eq!(buffer.spare_len(), if outcome == 2 { 2 } else { 0 });
+            assert_eq!(
+                buffer.buf.len() - buffer.filled(),
+                if outcome == 2 { 2 } else { 0 }
+            );
             assert_eq!(buffer.read_from(&mut &b"!"[..]).unwrap(), 1);
             assert_eq!(buffer.buffer(), [expected, b"!"].concat());
-        }
-    }
-
-    #[test]
-    fn allocate_returns_old_storage_and_prepares_new_capacity() {
-        for consumed in [0, 2, 6] {
-            for additional in [0, 1, 32] {
-                let mut buffer = BytesBuf::with_capacity(16);
-                buffer.extend_from_slice(b"--abcdef");
-                let retained = buffer.split_to(2);
-                buffer.try_init(b'x', 4);
-                buffer.consume(consumed);
-                let expected = &b"abcdef"[consumed..];
-                let address = buffer.buf.as_ptr();
-
-                let mut old = buffer.allocate(additional);
-                assert_eq!(old.as_ptr(), address);
-                assert_eq!(&old[..], b"abcdefxxxx");
-                assert_eq!(buffer.buffer(), expected);
-                assert_eq!(buffer.consumed(), 0);
-                assert!(buffer.spare() >= additional);
-                assert_eq!(buffer.spare_len(), 0);
-
-                old.fill(b'z');
-                assert_eq!(buffer.buffer(), expected);
-                assert_eq!(&retained[..], b"--");
-                assert_eq!(buffer.read_from(&mut &b"!"[..]).unwrap(), 1);
-                assert_eq!(buffer.buffer(), [expected, b"!"].concat());
-                drop(buffer);
-                assert!(old.iter().all(|&byte| byte == b'z'));
-            }
-        }
-    }
-
-    #[test]
-    fn allocate_rejects_overflow_without_changing_buffer() {
-        let mut buffer = BytesBuf::with_capacity(16);
-        buffer.extend_from_slice(b"abcdef");
-        buffer.consume(2);
-        buffer.try_init(b'x', 4);
-        let address = buffer.buffer().as_ptr();
-
-        for additional in [usize::MAX, isize::MAX as usize] {
-            assert!(catch_unwind(AssertUnwindSafe(|| buffer.allocate(additional))).is_err());
-            assert_eq!(buffer.buffer(), b"cdef");
-            assert_eq!(buffer.buffer().as_ptr(), address);
-            assert_eq!(buffer.consumed(), 2);
-            assert_eq!(buffer.capacity(), 16);
-            assert_eq!(&buffer.buf[buffer.consumed + buffer.remaining..], b"xxxx");
         }
     }
 
@@ -2652,10 +2347,6 @@ mod test {
 
     #[test]
     fn buf_cursor_operations_agree_with_buffered_bytes() {
-        fn header<B: Buf>(input: &mut B) -> (u16, u16) {
-            (input.get_u16(), input.get_u16())
-        }
-
         let mut buffer = BytesBuf::with_capacity(16);
         buffer.try_init(0, buffer.spare());
         buffer.read_from(&mut &b"\x01\x02\x03\x04tail"[..]).unwrap();
@@ -2670,6 +2361,10 @@ mod test {
         assert!(buffer.chunk().is_empty());
         buffer.advance(0);
         assert!(buffer.chunk().is_empty());
+
+        fn header<B: Buf>(input: &mut B) -> (u16, u16) {
+            (input.get_u16(), input.get_u16())
+        }
     }
 
     #[test]
@@ -2871,56 +2566,46 @@ mod test {
 
     #[test]
     fn take_views_accept_ranges_without_copying() {
-        fn check<I: std::ops::RangeBounds<usize> + Clone>(range: I, start: usize, end: usize) {
+        for (range, start, end) in [
+            ((Unbounded, Unbounded), 0, 6),
+            ((Included(2), Unbounded), 2, 6),
+            ((Unbounded, Excluded(4)), 0, 4),
+            ((Unbounded, Included(3)), 0, 4),
+            ((Included(1), Included(3)), 1, 4),
+            ((Included(1), Excluded(4)), 1, 4),
+            ((Included(6), Unbounded), 6, 6),
+            ((Unbounded, Excluded(0)), 0, 0),
+            ((Excluded(0), Included(3)), 1, 4),
+        ] {
             for consume in [None].into_iter().chain((0..=6).map(Some)) {
                 let mut buffer = BytesBuf::with_capacity(32);
                 buffer.extend_from_slice(b"old:abcdef");
                 buffer.consume(4);
                 let address = buffer.buffer().as_ptr();
-                let view = buffer.take_view(range.clone(), consume);
+                let view = buffer.take_view(range, consume);
                 assert_eq!(view, &b"abcdef"[start..end]);
                 assert_eq!(view.as_ptr(), address.wrapping_add(start));
                 assert_eq!(buffer.buffer(), &b"abcdef"[consume.unwrap_or(end)..]);
             }
         }
-        check(.., 0, 6);
-        check(2.., 2, 6);
-        check(..4, 0, 4);
-        check(..=3, 0, 4);
-        check(1..=3, 1, 4);
-        check(1..4, 1, 4);
-        check(6.., 6, 6);
-        check(..0, 0, 0);
-        check(
-            (std::ops::Bound::Excluded(0), std::ops::Bound::Included(3)),
-            1,
-            4,
-        );
     }
 
     #[test]
-    fn take_view_rejects_invalid_slice_ranges_without_consuming_input() {
-        fn check(range: impl std::ops::RangeBounds<usize>, consume: usize) {
-            let mut buffer = BytesBuf::with_capacity(32);
-            let spare = buffer.spare();
-            buffer.try_init(0, spare);
-            buffer.read_from(&mut &b"old:abcdef"[..]).unwrap();
+    fn custom_indices_and_bounds_work_for_views_and_appending_across_reservation() {
+        for capacity in [0, 8, 32] {
+            let mut buffer = BytesBuf::with_capacity(capacity);
+            buffer.extend_from_slice(b"old:abcdef");
             buffer.consume(4);
             let address = buffer.buffer().as_ptr();
-            let consumed = buffer.consumed();
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    buffer.take_view(range, Some(consume));
-                }))
-                .is_err()
-            );
-            assert_eq!(buffer.consumed(), consumed);
-            assert_eq!(buffer.buffer(), b"abcdef");
-            assert_eq!(buffer.buffer().as_ptr(), address);
+            let view = buffer.take_view(Tail(2), Some(1));
+            assert_eq!(view, b"cdef");
+            assert_eq!(view.as_ptr(), address.wrapping_add(2));
+            assert_eq!(buffer.buffer(), b"bcdef");
+            buffer.extend_from_within(Tail(2));
+            assert_eq!(buffer.buffer(), b"bcdefdef");
+            buffer.extend_from_within(Tail(buffer.remaining()));
+            assert_eq!(buffer.buffer(), b"bcdefdef");
         }
-        check(..=usize::MAX, 1);
-        check(..=6, 1);
-        check((Excluded(usize::MAX), Unbounded), 1);
     }
 
     struct Tail(usize);
@@ -2944,24 +2629,6 @@ mod test {
     }
 
     #[test]
-    fn custom_indices_and_bounds_work_for_views_and_appending_across_reservation() {
-        for capacity in [0, 8, 32] {
-            let mut buffer = BytesBuf::with_capacity(capacity);
-            buffer.extend_from_slice(b"old:abcdef");
-            buffer.consume(4);
-            let address = buffer.buffer().as_ptr();
-            let view = buffer.take_view(Tail(2), Some(1));
-            assert_eq!(view, b"cdef");
-            assert_eq!(view.as_ptr(), address.wrapping_add(2));
-            assert_eq!(buffer.buffer(), b"bcdef");
-            buffer.extend_from_within(Tail(2));
-            assert_eq!(buffer.buffer(), b"bcdefdef");
-            buffer.extend_from_within(Tail(buffer.remaining()));
-            assert_eq!(buffer.buffer(), b"bcdefdef");
-        }
-    }
-
-    #[test]
     fn reclaimed_split_storage_can_be_filled_and_read_again() {
         for capacity in [256, 1024] {
             let mut buffer = BytesBuf::with_capacity(capacity);
@@ -2978,6 +2645,7 @@ mod test {
 
             let expected = buffer.buffer().to_vec();
             let mut input = &b"!"[..];
+            buffer.reserve(1);
             assert_eq!(buffer.read_from(&mut input).unwrap(), 1);
             assert!(input.is_empty());
             assert_eq!(&buffer.buffer()[..expected.len()], expected);
@@ -2995,7 +2663,7 @@ mod test {
     }
 
     #[test]
-    fn clearing_or_consuming_all_input_reuses_storage() {
+    fn read_from_appends_after_cleared_or_consumed_input() {
         for clear in [false, true] {
             let mut buffer = BytesBuf::with_capacity(64);
             buffer.extend_from_slice(b"old");
@@ -3011,82 +2679,10 @@ mod test {
             assert!(buffer.buf[3..].iter().all(|&byte| byte == 0xa5));
             assert_eq!(buffer.read_from(&mut &b"new"[..]).unwrap(), 3);
             assert_eq!(buffer.buffer(), b"new");
+            assert_eq!(buffer.consumed(), if clear { 0 } else { 3 });
             assert_eq!(buffer.buf.as_ptr(), address);
             assert_eq!(buffer.capacity(), 64);
         }
-    }
-
-    #[test]
-    fn make_room_compacts_consumed_space_or_grows_above_half_full() {
-        for initialized in [false, true] {
-            for (filled, consumed, grows) in [
-                (0, 0, false),
-                (1, 0, false),
-                (31, 0, false),
-                (32, 0, false),
-                (33, 0, true),
-                (48, 0, true),
-                (63, 0, true),
-                (64, 0, true),
-                (40, 32, false),
-                (63, 40, false),
-                (64, 32, false),
-                (64, 64, false),
-            ] {
-                let mut buffer = BytesBuf::with_capacity(64);
-                buffer.extend_from_slice(&vec![0x5a; filled]);
-                buffer.consume(consumed);
-                if initialized {
-                    buffer.try_init(0xa5, buffer.spare());
-                }
-                let address = buffer.buf.as_ptr();
-                buffer.make_room();
-                if !grows {
-                    assert_eq!(buffer.capacity(), 64);
-                    assert_eq!(buffer.buf.as_ptr(), address);
-                } else {
-                    assert!(buffer.capacity() >= 128);
-                }
-                assert_eq!(buffer.buffer_size, buffer.capacity());
-                assert_eq!(buffer.buffer(), vec![0x5a; filled - consumed]);
-                assert!(buffer.spare() >= 32);
-            }
-        }
-    }
-
-    #[test]
-    fn make_room_reuses_capacity_across_refills() {
-        let mut buffer = BytesBuf::with_capacity(64);
-        buffer.extend_from_slice(&[b'x'; 64]);
-        let address = buffer.buf.as_ptr();
-        for _ in 0..3 {
-            buffer.consume(36);
-            buffer.make_room();
-            assert_eq!(buffer.capacity(), 64);
-            assert_eq!(buffer.buf.as_ptr(), address);
-            assert_eq!(buffer.buffer(), &[b'x'; 28]);
-            assert!(buffer.spare() >= 32);
-            buffer.extend_from_slice(&[b'x'; 36]);
-        }
-    }
-
-    #[test]
-    fn exhausted_views_use_the_recorded_growth_size() {
-        let mut buffer = BytesBuf::with_capacity(64);
-        buffer.extend_from_slice(&[0x55; 64]);
-        buffer.make_room();
-        assert!(buffer.capacity() >= 128);
-        let grown = buffer.buffer_size;
-        assert_eq!(grown, buffer.capacity());
-        let rest = buffer.spare();
-        buffer.extend_from_slice(&vec![0x66; rest]);
-        let retained = buffer.split_to(buffer.remaining());
-        assert_eq!(buffer.capacity(), 0);
-        buffer.make_room();
-        assert!(buffer.capacity() >= grown.div_ceil(2));
-        assert_eq!(buffer.buffer_size, grown);
-        assert_eq!(&retained[..64], &[0x55; 64]);
-        assert_eq!(&retained[64..], vec![0x66; rest]);
     }
 
     // Former public documentation examples stay executable inside this private module.
@@ -3125,7 +2721,7 @@ mod test {
     }
 
     #[test]
-    fn example_split_bytes() {
+    fn example_take_bytes() {
         let mut buf = BytesBuf::new();
         buf.extend_from_slice(b"<hello>tail");
         let bytes = buf.take_bytes(1..6, Some(7));

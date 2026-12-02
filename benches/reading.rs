@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BytesMut};
 use bytesreader::BytesReader;
+use bytesreader::policy::DefaultPolicy;
 use leftover::LeftoverReader;
 use memchr::memchr;
 
@@ -223,7 +224,10 @@ impl Lines {
 // A caller-owned parsing loop. It keeps offsets across reads and decides
 // whether a partial record at EOF is an error.
 #[inline(always)]
-fn next_end<R: Read>(reader: &mut BytesReader<R>, lines: &mut Lines) -> io::Result<Option<usize>> {
+fn next_end<R: Read>(
+    reader: &mut BytesReader<R, DefaultPolicy>,
+    lines: &mut Lines,
+) -> io::Result<Option<usize>> {
     loop {
         if let Some(end) = lines.line_end(reader.buffer()) {
             return Ok(Some(end));
@@ -404,11 +408,11 @@ fn without_scratch<R: BufRead, const OWNED: bool, const VERIFY: bool>(
 }
 
 // The same complete-record assumption, using take_view to consume the record.
-// Comparing this with without_scratch::<BytesReader<_>> separates the record
-// operation from the parsing state maintained by next_end.
+// Comparing this with without_scratch::<BytesReader<_, DefaultPolicy>> separates
+// the record operation from the parsing state maintained by next_end.
 #[inline(never)]
 fn without_scratch_take_view<R: Read, const OWNED: bool, const VERIFY: bool>(
-    mut reader: BytesReader<R>,
+    mut reader: BytesReader<R, DefaultPolicy>,
 ) -> (usize, usize) {
     let mut totals = (0, 0);
     loop {

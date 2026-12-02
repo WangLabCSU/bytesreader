@@ -5,9 +5,20 @@
 [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-bytesreader-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/bytesreader)
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/WangLabCSU/bytesreader/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/WangLabCSU/bytesreader/actions?query=branch%3Amain)
 
-**bytesreader** is a growable buffered reader for records, including those
-larger than its input buffer. Keep data in the buffer while reading more,
-then borrow a slice or take ownership of it as a `BytesMut`.
+**bytesreader** is a growable buffered reader with three main operations:
+
+- `read_more` appends input without consuming data already in the buffer,
+  so you can accumulate a record across multiple reads.
+- `take_view` borrows selected bytes as a slice without copying.
+- `take_bytes` returns selected bytes as an owned `BytesMut`, without copying
+  when those bytes are consumed.
+
+In the [benchmarks below](#performance), `take_bytes` benefits mainly larger
+items. For small items that need owned storage, `take_view(...).to_vec()` can
+be faster; it copies the selected bytes into a `Vec<u8>`.
+
+The default policy grows the buffer as needed, allowing records to exceed its
+initial capacity.
 
 The crate works on stable Rust. The optional `nightly` feature uses
 `Read::read_buf` to fill the buffer and requires a nightly toolchain.
@@ -15,6 +26,139 @@ The crate works on stable Rust. The optional `nightly` feature uses
 The optional `hotpath` feature enables function profiling; `hotpath-alloc`
 also enables allocation tracking in the profiling example. See the
 [profiling instructions](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md#profiling).
+
+## Reading example
+
+Use `take_view(range, consume)` to borrow part of the buffer, or `take_bytes`
+to take it as an owned `BytesMut`. Both let you choose how much input to
+consume. Use `take_view(range, consume).to_vec()` to copy the selection into
+an owned `Vec<u8>`, which is often a better fit for small items.
+
+For example, given `<abc>tail`, `take_view(1..4, Some(5))` returns `abc` and
+leaves `tail`. Pass `None` instead of `Some(n)` to consume through the end of
+the selected range.
+
+`BytesReader` also provides the stable methods of
+[`std::io::BufReader`](https://doc.rust-lang.org/std/io/struct.BufReader.html),
+including `Read` and `BufRead`.
+
+The `LineReader` below reads lines, calling `read_more` when a line spans
+reads. Its `read_view` method borrows a line, `read_owned` copies it into a
+`Vec<u8>`, and `read_bytes` returns a `BytesMut` that can outlive the reader.
+The newline is consumed but not returned, and the last line does not need one.
+
+```rust
+use std::io::{self, Read};
+
+use bytes::BytesMut;
+use bytesreader::BytesReader;
+use bytesreader::policy::DefaultPolicy;
+
+struct LineReader<R> {
+    reader: BytesReader<R, DefaultPolicy>,
+}
+
+impl<R: Read> LineReader<R> {
+    fn with_capacity(capacity: usize, source: R) -> Self {
+        Self { reader: BytesReader::with_capacity(capacity, source) }
+    }
+
+    fn read_bytes(&mut self) -> io::Result<Option<BytesMut>> {
+        let Some((end, consume)) = self.line_bounds()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.reader.take_bytes(..end, Some(consume))))
+    }
+
+    fn read_view(&mut self) -> io::Result<Option<&[u8]>> {
+        let Some((end, consume)) = self.line_bounds()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.reader.take_view(..end, Some(consume))))
+    }
+
+    fn read_owned(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.read_view()?.map(|record| record.to_vec()))
+    }
+
+    fn line_bounds(&mut self) -> io::Result<Option<(usize, usize)>> {
+        let mut scanned = 0;
+        loop {
+            if let Some(offset) = self.reader.buffer()[scanned..].iter().position(|&b| b == b'\n') {
+                let end = scanned + offset;
+                return Ok(Some((end, end + 1)));
+            }
+            scanned = self.reader.buffer().len();
+            match self.reader.read_more() {
+                Ok(0) => return Ok(self.reader.has_remaining().then_some((scanned, scanned))),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+let mut reader = LineReader::with_capacity(4, &b"alpha\nbeta\ngamma"[..]);
+let bytes = reader.read_bytes()?.unwrap();
+assert_eq!(reader.read_view()?, Some(&b"beta"[..]));
+let owned = reader.read_owned()?.unwrap();
+assert_eq!(reader.read_view()?, None);
+drop(reader);
+assert_eq!(&bytes[..], b"alpha");
+assert_eq!(owned, b"gamma");
+# for capacity in [0, 1, 2, 4, 8] {
+#     let mut reader = LineReader::with_capacity(capacity, &b"\n\n\nx\ny\nz"[..]);
+#     assert!(reader.read_bytes()?.unwrap().is_empty());
+#     assert_eq!(reader.read_view()?, Some(&b""[..]));
+#     assert_eq!(reader.read_owned()?, Some(Vec::new()));
+#     assert_eq!(&reader.read_bytes()?.unwrap()[..], b"x");
+#     assert_eq!(reader.read_view()?, Some(&b"y"[..]));
+#     assert_eq!(reader.read_owned()?, Some(b"z".to_vec()));
+#     assert_eq!(reader.read_bytes()?, None);
+#     assert_eq!(reader.read_view()?, None);
+#     assert_eq!(reader.read_owned()?, None);
+# }
+# Ok::<(), io::Error>(())
+```
+
+## Buffer management policies
+
+Use `with_policy(policy, inner)` to choose how the reader reuses consumed space
+and reserves storage, or `with_policy_and_capacity(policy, capacity, inner)` to
+also choose the initial capacity. `new`, `with_capacity`, and `try_new_with`
+use `DefaultPolicy`, which reuses consumed space and grows storage as needed.
+It can grow from an initial capacity of zero.
+`MinSpare::new(n)` requests space for at least `n` additional bytes before each
+buffered read; zero requests one byte:
+
+```rust
+use std::io::{self, BufRead};
+
+use bytesreader::BytesReader;
+use bytesreader::policy::MinSpare;
+
+let mut reader = BytesReader::with_policy_and_capacity(
+    MinSpare::new(4096), 0, &b"hello"[..],
+);
+assert_eq!(reader.fill_buf()?, b"hello");
+assert!(reader.capacity() >= 4096);
+# Ok::<(), io::Error>(())
+```
+
+Implement `bytesreader::policy::BufferPolicy` for a custom strategy. Its
+`make_room` method receives a `Buffer` for inspecting space, reusing consumed
+space with `compact`, or requesting more with `reserve` or `try_reclaim`.
+Making room may allocate or copy data. Return `Ok(())` with at least one byte
+of append space available, or an error if the policy cannot make room.
+
+The policy runs before each read into the buffer. `fill_buf` reads only when
+the buffer is empty; `read_more` can append input while data remains. Reads
+that bypass buffering do not call the policy.
+
+Policy errors are returned without reading from the source. If a policy
+succeeds without leaving space, the reader panics before reading. Changes
+made while preparing space are not rolled back on error.
 
 ## Performance
 
@@ -171,96 +315,3 @@ cargo +nightly bench --bench reading --features nightly -- --summary=no
 
 See [benchmarks](https://github.com/WangLabCSU/bytesreader/blob/main/benches/README.md)
 for the other options.
-
-## Reading example
-
-Use `take_view(range, consume)` to borrow part of the buffer, or `take_bytes`
-to take it as an owned `BytesMut`. Both let you choose how much input to
-consume. To copy a view into a `Vec<u8>`, call `to_vec()` on it.
-
-For example, given `<abc>tail`, `take_view(1..4, Some(5))` returns `abc` and
-leaves `tail`. Pass `None` instead of `Some(n)` to consume through the end of
-the selected range.
-
-`BytesReader` also provides the stable methods of
-[`std::io::BufReader`](https://doc.rust-lang.org/std/io/struct.BufReader.html),
-including `Read` and `BufRead`.
-
-The `LineReader` below reads lines, calling `read_more` when a line spans
-reads. Its `read_view` method borrows a line, `read_owned` copies it into a
-`Vec<u8>`, and `read_bytes` returns a `BytesMut` that can outlive the reader.
-The newline is consumed but not returned, and the last line does not need one.
-
-```rust
-use std::io::{self, Read};
-
-use bytes::BytesMut;
-use bytesreader::BytesReader;
-
-struct LineReader<R> {
-    reader: BytesReader<R>,
-}
-
-impl<R: Read> LineReader<R> {
-    fn with_capacity(capacity: usize, source: R) -> Self {
-        Self { reader: BytesReader::with_capacity(capacity, source) }
-    }
-
-    fn line_bounds(&mut self) -> io::Result<Option<(usize, usize)>> {
-        let mut scanned = 0;
-        loop {
-            if let Some(offset) = self.reader.buffer()[scanned..].iter().position(|&b| b == b'\n') {
-                let end = scanned + offset;
-                return Ok(Some((end, end + 1)));
-            }
-            scanned = self.reader.buffer().len();
-            match self.reader.read_more() {
-                Ok(0) => return Ok(self.reader.has_remaining().then_some((scanned, scanned))),
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn read_bytes(&mut self) -> io::Result<Option<BytesMut>> {
-        let Some((end, consume)) = self.line_bounds()? else {
-            return Ok(None);
-        };
-        Ok(Some(self.reader.take_bytes(..end, Some(consume))))
-    }
-
-    fn read_view(&mut self) -> io::Result<Option<&[u8]>> {
-        let Some((end, consume)) = self.line_bounds()? else {
-            return Ok(None);
-        };
-        Ok(Some(self.reader.take_view(..end, Some(consume))))
-    }
-
-    fn read_owned(&mut self) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.read_view()?.map(|record| record.to_vec()))
-    }
-}
-
-let mut reader = LineReader::with_capacity(4, &b"alpha\nbeta\ngamma"[..]);
-let bytes = reader.read_bytes()?.unwrap();
-assert_eq!(reader.read_view()?, Some(&b"beta"[..]));
-let owned = reader.read_owned()?.unwrap();
-assert_eq!(reader.read_view()?, None);
-drop(reader);
-assert_eq!(&bytes[..], b"alpha");
-assert_eq!(owned, b"gamma");
-# for capacity in [0, 1, 8] {
-#     let mut reader = LineReader::with_capacity(capacity, &b"\n\n\nx\ny\nz"[..]);
-#     assert!(reader.read_bytes()?.unwrap().is_empty());
-#     assert_eq!(reader.read_view()?, Some(&b""[..]));
-#     assert_eq!(reader.read_owned()?, Some(Vec::new()));
-#     assert_eq!(&reader.read_bytes()?.unwrap()[..], b"x");
-#     assert_eq!(reader.read_view()?, Some(&b"y"[..]));
-#     assert_eq!(reader.read_owned()?, Some(b"z".to_vec()));
-#     assert_eq!(reader.read_bytes()?, None);
-#     assert_eq!(reader.read_view()?, None);
-#     assert_eq!(reader.read_owned()?, None);
-# }
-# Ok::<(), io::Error>(())
-```

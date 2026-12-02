@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytesreader::BytesReader;
+use bytesreader::policy::DefaultPolicy;
 use memchr::memchr;
 
 #[cfg(feature = "hotpath-alloc")]
@@ -34,7 +35,10 @@ impl Lines {
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "Lines"))]
-    fn next_end<R: Read>(&mut self, reader: &mut BytesReader<R>) -> io::Result<Option<usize>> {
+    fn next_end<R: Read>(
+        &mut self,
+        reader: &mut BytesReader<R, DefaultPolicy>,
+    ) -> io::Result<Option<usize>> {
         loop {
             if let Some(end) = self.find_end(reader.buffer()) {
                 return Ok(Some(end));

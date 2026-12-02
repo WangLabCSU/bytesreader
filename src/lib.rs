@@ -14,8 +14,10 @@ use std::{fmt, str};
 use bytes::BytesMut;
 
 mod buffer;
+pub mod policy;
 
 use self::buffer::BytesBuf;
+use self::policy::{BufferPolicy, DefaultPolicy};
 
 // ESP-IDF has a smaller default to accommodate limited RAM.
 const DEFAULT_BUF_SIZE: usize = cfg_select! {
@@ -23,30 +25,34 @@ const DEFAULT_BUF_SIZE: usize = cfg_select! {
     _ => 8 << 10,
 };
 
-/// A growable buffered reader backed by [`BytesMut`].
+/// A growable buffered reader with borrowed and owned access to input.
 ///
-/// `BytesReader<R>` reads ahead from a source so that small reads can use data
-/// already in memory. This reduces calls to the source when reading from files
-/// or network streams.
+/// [`read_more`](Self::read_more) appends input without consuming the data
+/// already in the buffer. This lets you accumulate a complete record across
+/// multiple reads, even when it exceeds the initial capacity.
+/// [`fill_buf`](Self::fill_buf) reads only when the buffer is empty.
+///
+/// Use [`take_view`](Self::take_view) to borrow a slice without copying, or
+/// [`take_bytes`](Self::take_bytes) to take owned bytes that can outlive the
+/// reader. Both let you choose how much input to consume without reading from
+/// the source. Taking owned bytes avoids copying when all selected bytes are
+/// consumed.
+///
+/// The performance benefit of [`take_bytes`](Self::take_bytes) appears mainly
+/// for larger items in the [benchmarks](crate#performance). For small items
+/// that need owned storage, `take_view(...).to_vec()` can be faster; it copies
+/// the selection into a [`Vec<u8>`].
 ///
 /// It provides all stable methods of [`BufReader`](io::BufReader), including
 /// the [`Read`] and [`BufRead`] methods. Sources that implement [`Seek`] also
 /// support seeking through the reader.
 ///
-/// Call [`read_more`](Self::read_more) when you need more input without
-/// consuming the data already in the buffer. It grows the buffer if needed,
-/// which may allocate or copy data. Capacity is not a memory limit.
-/// [`fill_buf`](Self::fill_buf) reads only when the buffer is empty.
+/// The default policy grows the buffer as needed, which may allocate or copy
+/// data. Use [`with_policy`](Self::with_policy) to customize buffer management.
 ///
-/// To work with data in the buffer, use [`take_view`](Self::take_view) to
-/// borrow a slice or [`take_bytes`](Self::take_bytes) to take an owned
-/// `BytesMut`. Both consume input without reading from the source.
-/// `take_view` does not copy data; `take_bytes` may allocate or copy, as
-/// described in its documentation.
-///
-/// The buffer can grow from an initial capacity of zero. Taking owned bytes
-/// can reduce its capacity, and later reads can increase it again. Failed
-/// calls to [`read_more`](Self::read_more) do not add data to the buffer.
+/// Capacity is not a memory limit. The default policy can grow the buffer from
+/// zero capacity. Taking owned bytes can reduce its capacity, and later reads
+/// can increase it again.
 ///
 /// Dropping the reader or calling [`into_inner`](Self::into_inner) discards
 /// data still in the buffer without rewinding the source. Reading directly
@@ -69,13 +75,14 @@ const DEFAULT_BUF_SIZE: usize = cfg_select! {
 /// assert_eq!(&bytes[..], b"def");
 /// # Ok::<(), io::Error>(())
 /// ```
-pub struct BytesReader<R: ?Sized> {
+pub struct BytesReader<R: ?Sized, P> {
     buf: BytesBuf,
+    policy: P,
     inner: R,
 }
 
-impl<R: Read> BytesReader<R> {
-    /// Creates a reader with the default buffer capacity.
+impl<R: Read> BytesReader<R, DefaultPolicy> {
+    /// Creates a reader with [`DefaultPolicy`] and the default buffer capacity.
     ///
     /// The default is currently 8 KiB (512 bytes on ESP-IDF), but may change.
     #[inline]
@@ -83,10 +90,14 @@ impl<R: Read> BytesReader<R> {
         Self::with_capacity(DEFAULT_BUF_SIZE, inner)
     }
 
-    /// Tries to allocate the default buffer, then calls `f` to create the source.
+    /// Creates a reader from `f` with [`DefaultPolicy`] and the default capacity.
+    ///
+    /// Calls `f` once, after allocating the buffer.
+    ///
+    /// # Errors
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] without calling `f` if allocation
-    /// fails. Otherwise, calls `f` once and returns any error it produces.
+    /// fails. Errors from `f` are returned unchanged.
     ///
     /// # Examples
     ///
@@ -103,10 +114,15 @@ impl<R: Read> BytesReader<R> {
     pub fn try_new_with(f: impl FnOnce() -> io::Result<R>) -> io::Result<Self> {
         let buf = BytesBuf::try_with_capacity(DEFAULT_BUF_SIZE)?;
         let inner = f()?;
-        Ok(Self { buf, inner })
+        Ok(Self {
+            buf,
+            policy: DefaultPolicy::new(),
+            inner,
+        })
     }
 
-    /// Creates a reader with room for at least `capacity` bytes.
+    /// Creates a reader with [`DefaultPolicy`] and room for at least `capacity`
+    /// bytes.
     ///
     /// With a capacity of zero, the buffer is allocated when first filled.
     /// Reading more input before consuming existing data can grow the buffer.
@@ -116,14 +132,57 @@ impl<R: Read> BytesReader<R> {
     /// Panics if the requested capacity exceeds `isize::MAX` bytes.
     #[inline]
     pub fn with_capacity(capacity: usize, inner: R) -> Self {
+        Self::with_policy_and_capacity(DefaultPolicy::new(), capacity, inner)
+    }
+}
+
+impl<R: Read, P: BufferPolicy> BytesReader<R, P> {
+    /// Creates a reader with `policy` and the default buffer capacity.
+    ///
+    /// The default is currently 8 KiB (512 bytes on ESP-IDF), but may change.
+    /// Allocates the buffer without reading from `inner` or calling the policy.
+    /// The policy manages space for buffered reads; see
+    /// [`read_more`](Self::read_more).
+    #[inline]
+    pub fn with_policy(policy: P, inner: R) -> Self {
+        Self::with_policy_and_capacity(policy, DEFAULT_BUF_SIZE, inner)
+    }
+
+    /// Creates a reader with `policy` and room for at least `capacity` bytes.
+    ///
+    /// Allocates the buffer without reading from `inner` or calling the policy.
+    /// A capacity of zero leaves allocation to the policy when input is needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the requested capacity exceeds `isize::MAX` bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{self, BufRead};
+    ///
+    /// use bytesreader::BytesReader;
+    /// use bytesreader::policy::MinSpare;
+    ///
+    /// let mut reader = BytesReader::with_policy_and_capacity(
+    ///     MinSpare::new(8), 0, &b"hello"[..],
+    /// );
+    /// assert_eq!(reader.fill_buf()?, b"hello");
+    /// assert!(reader.capacity() >= 8);
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    #[inline]
+    pub fn with_policy_and_capacity(policy: P, capacity: usize, inner: R) -> Self {
         Self {
             buf: BytesBuf::with_capacity(capacity),
+            policy,
             inner,
         }
     }
 }
 
-impl<R: ?Sized> BytesReader<R> {
+impl<R: ?Sized, P> BytesReader<R, P> {
     /// Returns a reference to the underlying reader.
     ///
     /// Reading directly from it can skip data still in the buffer.
@@ -189,24 +248,12 @@ impl<R: ?Sized> BytesReader<R> {
     /// and leaves `tail`.
     ///
     /// No bytes are copied and no input is read. The slice can include bytes
-    /// that remain in the buffer. Finish using it before reading or consuming
-    /// more input.
+    /// that remain in the buffer.
     ///
     /// # Panics
     ///
     /// Panics if the range is invalid or you ask to consume more bytes than remain.
     /// No bytes are consumed in either case.
-    ///
-    /// ```compile_fail
-    /// use std::io::BufRead;
-    ///
-    /// use bytesreader::BytesReader;
-    /// let mut reader = BytesReader::new(&b"ab"[..]);
-    /// reader.fill_buf().unwrap();
-    /// let view = reader.take_view(..1, None);
-    /// reader.read_more().unwrap();
-    /// println!("{view:?}"); // The view still borrows the reader.
-    /// ```
     #[inline]
     pub fn take_view(&mut self, range: impl RangeBounds<usize>, consume: Option<usize>) -> &[u8] {
         self.buf.take_view(range, consume)
@@ -223,7 +270,10 @@ impl<R: ?Sized> BytesReader<R> {
     /// they are copied into new storage instead. Splitting can also allocate.
     /// This method does not read from the source.
     ///
-    /// You can keep the result across further reads or after dropping the reader.
+    /// Avoiding the copy benefits mainly larger items in the
+    /// [benchmarks](crate#performance). For small items, copying with
+    /// `take_view(range, consume).to_vec()` can be faster and returns an owned
+    /// [`Vec<u8>`]. See [`take_view`](Self::take_view).
     ///
     /// # Panics
     ///
@@ -239,36 +289,68 @@ impl<R: ?Sized> BytesReader<R> {
     }
 }
 
-impl<R: ?Sized + Read> BytesReader<R> {
-    /// Reads more input into the buffer, keeping the data already there.
+impl<R: ?Sized + Read, P: BufferPolicy> BytesReader<R, P> {
+    /// Appends input to the buffer without consuming existing data.
     ///
     /// Reads from the source once and returns the number of bytes added.
-    /// If it returns zero, existing data stays in the buffer. You can try
-    /// reading again later.
+    /// Returns `Ok(0)` when the source returns no data. Later calls may still
+    /// read more input.
     ///
-    /// The buffer grows if more space is needed, which may allocate or copy
-    /// data. Making room can discard previously consumed bytes, even when
-    /// the read fails.
-    ///
-    /// With the `nightly` feature, uses `Read::read_buf` on the source.
-    /// Otherwise, uses [`Read::read`].
+    /// The configured policy makes room before each read and may allocate,
+    /// copy data, or discard consumed bytes. The default policy grows the
+    /// buffer as needed.
     ///
     /// # Errors
     ///
-    /// Returns errors from the source, including [`io::ErrorKind::Interrupted`],
-    /// without retrying. Bytes from a failed read are not added to the buffer.
+    /// Returns errors from the policy or source. A policy error prevents the
+    /// read. Source errors, including [`io::ErrorKind::Interrupted`], are not
+    /// retried.
+    ///
+    /// On error, no input is added to the buffer. Changes made while preparing
+    /// space are not rolled back, including changes to the policy's state.
     ///
     /// # Panics
     ///
-    /// Panics if the required capacity exceeds `isize::MAX` bytes, the
-    /// source panics, or `read` reports more bytes than requested.
-    #[inline]
+    /// Panics if the policy succeeds without leaving space for input, or if
+    /// `read` reports more bytes than requested.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use bytesreader::BytesReader;
+    ///
+    /// let mut reader = BytesReader::with_capacity(4, &b"abcdef"[..]);
+    /// assert_eq!(reader.read_more()?, 4);
+    /// assert_eq!(reader.buffer(), b"abcd");
+    ///
+    /// assert_eq!(reader.read_more()?, 2);
+    /// assert_eq!(reader.buffer(), b"abcdef");
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    // Keep policy decisions visible to fill_buf and the concrete Read source.
+    #[inline(always)]
     pub fn read_more(&mut self) -> io::Result<usize> {
+        // Recover exhausted space without allocating or copying before asking
+        // the policy to make room. Keep initialized storage available for reuse.
+        if self.buf.is_empty() {
+            self.buf.clear();
+        }
+
+        self.policy.make_room(&mut self.buf.as_buffer())?;
+
+        // A safe policy can violate its space contract. An empty destination
+        // could return zero without reaching EOF, so reject it before reading.
+        assert!(
+            self.buf.spare() != 0,
+            "buffer policy left no space for input"
+        );
         self.buf.read_from(&mut self.inner)
     }
 }
 
-impl<R: ?Sized + Seek> BytesReader<R> {
+impl<R: ?Sized + Seek, P> BytesReader<R, P> {
     /// Seeks by `offset` bytes relative to the current position.
     ///
     /// If the destination is within the buffer, moves to it without seeking
@@ -319,8 +401,9 @@ impl<R: ?Sized + Seek> BytesReader<R> {
     }
 }
 
-impl<R: ?Sized + Read> BufRead for BytesReader<R> {
-    /// Returns a slice of the buffer, filling it with one read if it is empty.
+impl<R: ?Sized + Read, P: BufferPolicy> BufRead for BytesReader<R, P> {
+    /// Returns the buffered input, reading from the source once if the buffer
+    /// is empty.
     ///
     /// An empty slice indicates that the source returned zero bytes. A later
     /// call can read again. When reading, the allocation costs, errors, and
@@ -346,7 +429,7 @@ impl<R: ?Sized + Read> BufRead for BytesReader<R> {
     }
 }
 
-impl<R: ?Sized + Read> Read for BytesReader<R> {
+impl<R: ?Sized + Read, P: BufferPolicy> Read for BytesReader<R, P> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Bypass an empty buffer when the destination can hold at least its
@@ -365,24 +448,28 @@ impl<R: ?Sized + Read> Read for BytesReader<R> {
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         // As in read, bypass an empty buffer when the destinations can hold a
         // full batch. Forwarding preserves the source's vectored implementation.
-        let total_len = bufs.iter().map(|b| b.len()).sum::<usize>();
-        if self.buf.is_empty() && total_len >= self.capacity() {
-            self.buf.clear();
-            return self.inner.read_vectored(bufs);
+        if self.buf.is_empty() {
+            let total_len = bufs.iter().map(|b| b.len()).sum::<usize>();
+            if total_len >= self.capacity() {
+                self.buf.clear();
+                return self.inner.read_vectored(bufs);
+            }
+            self.read_more()?;
         }
 
         // The slice implementation fills the destinations in order and reports
-        // the total copied. Advance our buffer by exactly that amount.
-        let mut rem = self.fill_buf()?;
+        // the total copied, bounded by the remaining data. Consume that amount
+        // directly instead of clamping it again through BufRead::consume.
+        let mut rem = self.buffer();
         let nread = rem.read_vectored(bufs)?;
-        self.consume(nread);
+        self.buf.consume(nread);
         Ok(nread)
     }
 
     // Small read_exacts are common in parsers. Handle a field already in the
     // buffer with one copy instead of entering the default read loop.
     #[inline]
-    fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         if self
             .buf
             .consume_with(buf.len(), |claimed| buf.copy_from_slice(claimed))
@@ -390,24 +477,32 @@ impl<R: ?Sized + Read> Read for BytesReader<R> {
             return Ok(());
         }
 
-        // Continue across short reads and retry interruptions until the entire
-        // destination is filled. EOF before completion is an error.
-        while !buf.is_empty() {
-            match self.read(buf) {
-                Ok(0) => break,
-                Ok(n) => buf = &mut buf[n..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+        // Keep refill and error handling out of the buffered read_exact fast path.
+        #[inline(never)]
+        fn read_exact_outline<R: ?Sized + Read>(
+            reader: &mut R,
+            mut buf: &mut [u8],
+        ) -> io::Result<()> {
+            // Continue across short reads and retry interruptions until the entire
+            // destination is filled. EOF before completion is an error.
+            while !buf.is_empty() {
+                match reader.read(buf) {
+                    Ok(0) => break,
+                    Ok(n) => buf = &mut buf[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if !buf.is_empty() {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ))
+            } else {
+                Ok(())
             }
         }
-        if !buf.is_empty() {
-            Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ))
-        } else {
-            Ok(())
-        }
+        read_exact_outline(self, buf)
     }
 
     // The source may have an optimized read_to_end, such as File's use of the
@@ -526,7 +621,7 @@ impl<R: ?Sized + Read> Read for BytesReader<R> {
     }
 }
 
-impl<R: ?Sized + fmt::Debug> fmt::Debug for BytesReader<R> {
+impl<R: ?Sized + fmt::Debug, P> fmt::Debug for BytesReader<R, P> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("BytesReader")
             .field("reader", &&self.inner)
@@ -538,13 +633,12 @@ impl<R: ?Sized + fmt::Debug> fmt::Debug for BytesReader<R> {
     }
 }
 
-impl<R: ?Sized + Seek> Seek for BytesReader<R> {
+impl<R: ?Sized + Seek, P> Seek for BytesReader<R, P> {
     /// Seeks to a byte position, discarding remaining data on success.
     ///
     /// [`SeekFrom::Current`] is relative to the caller's position, accounting
-    /// for input already read ahead of it. After success,
-    /// [`into_inner`](Self::into_inner) returns the source at the requested
-    /// position. Use [`seek_relative`](Self::seek_relative) to seek within
+    /// for input already read ahead of it.
+    /// Use [`seek_relative`](Self::seek_relative) to seek within
     /// the buffer, including consumed bytes, without discarding its contents.
     ///
     /// # Errors
@@ -617,102 +711,260 @@ mod test {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io::{self, BufRead, BufReader, Cursor, IoSliceMut, Read, Seek, SeekFrom};
-    use std::ops::Bound::{Excluded, Included, Unbounded};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::{BytesReader, DEFAULT_BUF_SIZE};
+    use crate::policy::{Buffer, BufferPolicy, DefaultPolicy, MinSpare};
 
-    // Count only on the calling thread so parallel tests do not affect each
-    // other.
-    thread_local! {
-        static TRACK: Cell<bool> = const { Cell::new(false) };
-        pub(crate) static COUNT: Cell<usize> = const { Cell::new(0) };
-        pub(crate) static FAIL_NEXT_ALLOCATION: Cell<bool> = const { Cell::new(false) };
-    }
-
-    struct Allocator;
-
-    // SAFETY: successful operations forward the caller's pointer/layout to
-    // System. An injected failure returns null without touching an existing
-    // allocation. The const thread-local Cells do not allocate.
-    unsafe impl GlobalAlloc for Allocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if TRACK.try_with(Cell::get).unwrap_or(false) {
-                COUNT.with(|n| n.set(n.get() + 1));
-            }
-            if FAIL_NEXT_ALLOCATION
-                .try_with(|fail| fail.replace(false))
-                .unwrap_or(false)
-            {
-                return std::ptr::null_mut();
-            }
-            unsafe { System.alloc(layout) }
+    #[test]
+    fn policy_only_runs_before_buffered_source_reads() {
+        #[derive(Default)]
+        struct Counting {
+            calls: usize,
+            states: Vec<(usize, usize)>,
         }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            if TRACK.try_with(Cell::get).unwrap_or(false) {
-                COUNT.with(|n| n.set(n.get() + 1));
-            }
-            if FAIL_NEXT_ALLOCATION
-                .try_with(|fail| fail.replace(false))
-                .unwrap_or(false)
-            {
-                return std::ptr::null_mut();
-            }
-            unsafe { System.realloc(ptr, layout, size) }
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: Allocator = Allocator;
-
-    // Return the result and number of allocation/reallocation calls during the
-    // operation on this thread. Calls must not be nested: each resets the
-    // counter.
-    pub(crate) fn allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-        struct Stop;
-        impl Drop for Stop {
-            fn drop(&mut self) {
-                TRACK.with(|track| track.set(false));
+        impl BufferPolicy for Counting {
+            fn make_room(&mut self, buffer: &mut Buffer<'_>) -> io::Result<()> {
+                self.calls += 1;
+                self.states.push((buffer.remaining(), buffer.consumed()));
+                assert_eq!(
+                    buffer.spare() + buffer.remaining() + buffer.consumed(),
+                    buffer.capacity()
+                );
+                DefaultPolicy::new().make_room(buffer)
             }
         }
 
-        COUNT.with(|count| count.set(0));
-        TRACK.with(|track| track.set(true));
-        let stop = Stop;
-        let result = operation();
-        // Stop tracking even when an assertion inside operation unwinds.
-        drop(stop);
-        (result, COUNT.with(Cell::get))
+        let mut reader = BytesReader::with_policy_and_capacity(
+            Counting::default(),
+            4,
+            source(b"abcdefghijkl", 2),
+        );
+        assert_eq!(reader.fill_buf().unwrap(), b"ab");
+        assert_eq!(reader.policy.calls, 1);
+        assert_eq!(reader.get_ref().calls, 1);
+        assert_eq!(reader.take_view(..1, None), b"a");
+        assert_eq!(reader.fill_buf().unwrap(), b"b");
+        assert_eq!(reader.policy.calls, 1);
+        assert_eq!(reader.read_more().unwrap(), 2);
+        assert_eq!(reader.buffer(), b"bcd");
+        assert_eq!(reader.policy.states, [(0, 0), (1, 1)]);
+
+        reader.consume(usize::MAX);
+        let mut direct = [0; 8];
+        assert_eq!(reader.read(&mut direct).unwrap(), 2);
+        assert_eq!(&direct[..2], b"ef");
+        let mut vectored = [0; 8];
+        assert_eq!(
+            reader
+                .read_vectored(&mut [IoSliceMut::new(&mut vectored)])
+                .unwrap(),
+            2
+        );
+        assert_eq!(&vectored[..2], b"gh");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"ijkl");
+        assert_eq!(reader.policy.calls, 2);
     }
 
-    struct Source<'a> {
-        data: &'a [u8],
-        chunk: usize,
-        calls: usize,
-        destination: usize,
-    }
+    #[test]
+    fn policy_constructors_move_sources_and_defer_policy_calls() {
+        struct Counting(usize);
+        impl BufferPolicy for Counting {
+            fn make_room(&mut self, buffer: &mut Buffer<'_>) -> io::Result<()> {
+                self.0 += 1;
+                buffer.reserve(4);
+                Ok(())
+            }
+        }
 
-    impl Read for Source<'_> {
-        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-            self.calls += 1;
-            self.destination = dst.as_ptr() as usize;
-            let len = dst.len().min(self.chunk);
-            self.data.read(&mut dst[..len])
+        for capacity in [None, Some(0), Some(8)] {
+            let inner = Cursor::new(b"abcdefgh".to_vec());
+            let address = inner.get_ref().as_ptr();
+            let (mut reader, count) = allocations(|| match capacity {
+                None => BytesReader::with_policy(Counting(0), inner),
+                Some(capacity) => {
+                    BytesReader::with_policy_and_capacity(Counting(0), capacity, inner)
+                }
+            });
+            let capacity = capacity.unwrap_or(DEFAULT_BUF_SIZE);
+            assert_eq!(count, usize::from(capacity != 0));
+            assert_eq!(reader.capacity(), capacity);
+            assert!(reader.buffer().is_empty());
+            assert_eq!(reader.get_ref().get_ref().as_ptr(), address);
+            assert_eq!(reader.get_ref().position(), 0);
+            assert_eq!(reader.policy.0, 0);
+            assert!(reader.read_more().unwrap() > 0);
+            assert_eq!(reader.policy.0, 1);
         }
     }
 
-    fn source(data: &[u8], chunk: usize) -> Source<'_> {
-        Source {
-            data,
-            chunk,
-            calls: 0,
-            destination: 0,
+    #[test]
+    fn custom_policy_preserves_retained_results_and_seek() {
+        let mut reader = BytesReader::with_policy_and_capacity(
+            MinSpare::new(4),
+            8,
+            Cursor::new(b"abcdefghijklmnop"),
+        );
+        reader.fill_buf().unwrap();
+        let mut owned = reader.take_bytes(1..3, Some(4));
+        assert_eq!(reader.buffer(), b"efgh");
+        assert_eq!(reader.get_ref().position(), 8);
+
+        owned.fill(b'!');
+        assert_eq!(reader.read_more().unwrap(), 4);
+        assert_eq!(reader.buffer(), b"efghijkl");
+        assert_eq!(&owned[..], b"!!");
+        reader.consume(2);
+        Seek::seek_relative(&mut reader, -1).unwrap();
+        assert_eq!(reader.buffer(), b"fghijkl");
+        assert_eq!(reader.stream_position().unwrap(), 5);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"fghijklmnop");
+    }
+
+    #[test]
+    fn custom_policy_handles_zero_capacity_short_reads_and_owned_splits() {
+        for minimum in [0, 1, 8] {
+            let mut reader = BytesReader::with_policy_and_capacity(
+                MinSpare::new(minimum),
+                0,
+                source(b"abcdef", 1),
+            );
+            assert_eq!(reader.fill_buf().unwrap(), b"a");
+            assert!(reader.capacity() >= minimum.max(1));
+            assert_eq!(reader.get_ref().calls, 1);
+            let first = reader.take_bytes(.., None);
+            let mut rest = Vec::new();
+            while !reader.fill_buf().unwrap().is_empty() {
+                rest.extend_from_slice(reader.take_view(.., None));
+            }
+            assert_eq!(rest, b"bcdef");
+            assert_eq!(&first[..], b"a");
         }
+    }
+
+    #[test]
+    fn policy_failures_do_not_read_or_report_eof() {
+        enum Policy {
+            // Deliberately violate the safe trait's contract to check the caller.
+            NoSpace,
+            Reserve(usize),
+            Compact,
+            Reject(io::ErrorKind),
+            Default,
+        }
+        impl BufferPolicy for Policy {
+            fn make_room(&mut self, buffer: &mut Buffer<'_>) -> io::Result<()> {
+                match *self {
+                    Self::NoSpace => Ok(()),
+                    Self::Reserve(additional) => {
+                        buffer.reserve(additional);
+                        Ok(())
+                    }
+                    Self::Compact => {
+                        buffer.compact();
+                        Ok(())
+                    }
+                    Self::Reject(kind) => {
+                        buffer.compact();
+                        Err(kind.into())
+                    }
+                    Self::Default => DefaultPolicy::new().make_room(buffer),
+                }
+            }
+        }
+        let mut reader =
+            BytesReader::with_policy_and_capacity(Policy::NoSpace, 0, source(b"abc", 3));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = reader.fill_buf();
+            }))
+            .is_err()
+        );
+        assert_eq!(reader.get_ref().calls, 0);
+
+        let mut full =
+            BytesReader::with_policy_and_capacity(Policy::Default, 2, source(b"abcd", 2));
+        assert_eq!(full.read_more().unwrap(), 2);
+        full.policy = Policy::NoSpace;
+        assert_eq!(full.fill_buf().unwrap(), b"ab");
+        assert!(catch_unwind(AssertUnwindSafe(|| full.read_more())).is_err());
+        assert_eq!(full.buffer(), b"ab");
+        assert_eq!(full.get_ref().calls, 1);
+
+        reader.policy = Policy::Reserve(4);
+        assert_eq!(reader.read_more().unwrap(), 3);
+        reader.consume(1);
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
+            reader.policy = Policy::Reject(kind);
+            assert_eq!(reader.fill_buf().unwrap(), b"bc");
+            assert_eq!(reader.read_more().unwrap_err().kind(), kind);
+            assert_eq!(reader.get_ref().calls, 1);
+            assert_eq!(reader.buffer(), b"bc");
+        }
+        reader.policy = Policy::Compact;
+        assert_eq!(reader.read_more().unwrap(), 0);
+        assert_eq!(reader.get_ref().calls, 2);
+        assert_eq!(reader.buffer(), b"bc");
+    }
+
+    #[test]
+    fn policy_reclamation_preserves_retained_results_and_handles_panics() {
+        enum Policy {
+            Default,
+            Reclaim,
+            Panicking,
+        }
+        impl BufferPolicy for Policy {
+            fn make_room(&mut self, buffer: &mut Buffer<'_>) -> io::Result<()> {
+                match self {
+                    Self::Default => DefaultPolicy::new().make_room(buffer),
+                    Self::Reclaim => {
+                        if buffer.try_reclaim(8) {
+                            Ok(())
+                        } else {
+                            Err(io::ErrorKind::WouldBlock.into())
+                        }
+                    }
+                    Self::Panicking => {
+                        buffer.reserve(64);
+                        panic!("policy panic after reservation");
+                    }
+                }
+            }
+        }
+        let mut reader = BytesReader::with_policy_and_capacity(
+            Policy::Default,
+            16,
+            source(b"abcdefghijklmnopQRST", 16),
+        );
+        assert_eq!(reader.read_more().unwrap(), 16);
+        let owned = reader.take_bytes(..8, None);
+        reader.policy = Policy::Reclaim;
+        assert_eq!(
+            reader.read_more().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(reader.get_ref().calls, 1);
+        assert_eq!(reader.buffer(), b"ijklmnop");
+        assert_eq!(&owned[..], b"abcdefgh");
+        drop(owned);
+        let (result, count) = allocations(|| reader.read_more());
+        assert_eq!(result.unwrap(), 4);
+        assert_eq!(count, 0);
+        assert_eq!(reader.buffer(), b"ijklmnopQRST");
+
+        let owned = reader.take_bytes(..2, None);
+        reader.policy = Policy::Panicking;
+        assert!(catch_unwind(AssertUnwindSafe(|| reader.read_more())).is_err());
+        assert_eq!(reader.get_ref().calls, 2);
+        assert_eq!(reader.buffer(), b"klmnopQRST");
+        assert_eq!(&owned[..], b"ij");
+        reader.policy = Policy::Default;
+        assert_eq!(reader.read_more().unwrap(), 0);
     }
 
     #[test]
@@ -737,7 +989,7 @@ mod test {
     #[test]
     fn try_new_with_returns_source_error() {
         let error = io::Error::from_raw_os_error(1234);
-        let result = BytesReader::<&[u8]>::try_new_with(|| Err(error));
+        let result = BytesReader::<&[u8], DefaultPolicy>::try_new_with(|| Err(error));
         assert_eq!(result.unwrap_err().raw_os_error(), Some(1234));
     }
 
@@ -820,6 +1072,23 @@ mod test {
     }
 
     #[test]
+    fn vectored_reads_refill_then_scatter_short_destinations() {
+        let mut reader = BytesReader::with_capacity(8, source(b"abcdefgh", 8));
+        let mut a = [0; 2];
+        let mut b = [0; 3];
+        assert_eq!(
+            reader
+                .read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)])
+                .unwrap(),
+            5
+        );
+        assert_eq!(&a, b"ab");
+        assert_eq!(&b, b"cde");
+        assert_eq!(reader.buffer(), b"fgh");
+        assert_eq!(reader.get_ref().calls, 1);
+    }
+
+    #[test]
     fn vectored_reads_scatter_buffered_data_and_forward_large_reads() {
         struct Vectored<'a> {
             data: &'a [u8],
@@ -880,13 +1149,6 @@ mod test {
 
     #[test]
     fn bulk_read_helpers_match_bufreader_on_partial_input_and_utf8_errors() {
-        fn script(bytes: &'static [u8], fail: bool) -> Script {
-            let mut steps = VecDeque::from([Step::Data(bytes)]);
-            if fail {
-                steps.push_back(Step::Error(io::ErrorKind::Other));
-            }
-            Script(steps)
-        }
         for bytes in ["ab€文".as_bytes(), &b"ab\xffcd"[..], &b"ab\xe2\x82"[..]] {
             for capacity in [1, 3, 32] {
                 for fail in [false, true] {
@@ -920,6 +1182,14 @@ mod test {
                     assert_eq!(reader.buffer(), reference.buffer());
                 }
             }
+        }
+
+        fn script(bytes: &'static [u8], fail: bool) -> Script {
+            let mut steps = VecDeque::from([Step::Data(bytes)]);
+            if fail {
+                steps.push_back(Step::Error(io::ErrorKind::Other));
+            }
+            Script(steps)
         }
     }
 
@@ -1083,50 +1353,6 @@ mod test {
     }
 
     #[test]
-    fn read_more_appends_a_partial_record_and_can_grow() {
-        let mut reader = BytesReader::with_capacity(2, source(b"abcdefghij", 2));
-        while reader.buffer().len() < 10 {
-            assert!(reader.read_more().unwrap() > 0);
-        }
-        assert_eq!(reader.buffer(), b"abcdefghij");
-        assert!(reader.capacity() >= 10);
-        assert_eq!(reader.read_more().unwrap(), 0);
-        assert_eq!(reader.take_view(1..=7, Some(9)), b"bcdefgh");
-        assert_eq!(reader.buffer(), b"j");
-    }
-
-    enum Step {
-        Data(&'static [u8]),
-        Error(io::ErrorKind),
-        Panic,
-        Eof,
-    }
-
-    struct Script(VecDeque<Step>);
-    impl Read for Script {
-        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-            match self.0.pop_front().unwrap_or(Step::Eof) {
-                Step::Data(mut data) => {
-                    let n = data.read(dst)?;
-                    if !data.is_empty() {
-                        self.0.push_front(Step::Data(data));
-                    }
-                    Ok(n)
-                }
-                Step::Error(kind) => {
-                    dst.fill(b'?');
-                    Err(kind.into())
-                }
-                Step::Panic => {
-                    dst.fill(b'!');
-                    panic!("source panic");
-                }
-                Step::Eof => Ok(0),
-            }
-        }
-    }
-
-    #[test]
     fn appending_preserves_input_after_errors_panics_and_temporary_eof() {
         let script = Script(VecDeque::from([
             Step::Data(b"abc"),
@@ -1149,22 +1375,6 @@ mod test {
         assert_eq!(reader.fill_buf().unwrap(), b"bc");
         assert_eq!(reader.read_more().unwrap(), 3);
         assert_eq!(reader.take_view(.., None), b"bcXYZ");
-    }
-
-    #[test]
-    fn fill_buf_can_retry_errors_and_resume_after_eof() {
-        let script = Script(VecDeque::from([
-            Step::Error(io::ErrorKind::Interrupted),
-            Step::Eof,
-            Step::Data(b"next"),
-        ]));
-        let mut reader = BytesReader::with_capacity(8, script);
-        assert_eq!(
-            reader.fill_buf().unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert!(reader.fill_buf().unwrap().is_empty());
-        assert_eq!(reader.fill_buf().unwrap(), b"next");
     }
 
     #[test]
@@ -1197,30 +1407,6 @@ mod test {
         bytes[0] = b'X';
         assert_eq!(&bytes[..], b"Xbc");
         assert_eq!(reader.buffer(), b"bc>tail");
-    }
-
-    #[test]
-    fn invalid_extraction_ranges_and_consumption_leave_input_unchanged() {
-        let ranges = [
-            ((Included(4), Excluded(2)), None),
-            ((Unbounded, Included(usize::MAX)), None),
-            ((Excluded(usize::MAX), Unbounded), None),
-            ((Unbounded, Excluded(7)), Some(1)),
-            ((Unbounded, Unbounded), Some(7)),
-        ];
-        let mut reader = BytesReader::new(&b"abcdef"[..]);
-        reader.fill_buf().unwrap();
-        for (range, consume) in ranges {
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| {
-                    let _ = reader.take_view(range, consume);
-                }))
-                .is_err()
-            );
-            assert_eq!(reader.buffer(), b"abcdef");
-            assert!(catch_unwind(AssertUnwindSafe(|| reader.take_bytes(range, consume))).is_err());
-            assert_eq!(reader.buffer(), b"abcdef");
-        }
     }
 
     #[test]
@@ -1285,7 +1471,7 @@ mod test {
     fn standard_read_and_bufread_helpers_work_without_format_traits() {
         let input = b"alpha\n\nlonger line\ntail";
         let expected = ["alpha", "", "longer line", "tail"];
-        for capacity in [0, 1, 8, 64] {
+        for capacity in [0, 1, 2, 8, 64] {
             let reader = BytesReader::with_capacity(capacity, source(input, 3));
             assert_eq!(
                 reader.lines().collect::<io::Result<Vec<_>>>().unwrap(),
@@ -1332,8 +1518,11 @@ mod test {
 
     #[test]
     fn unsized_sources_support_reading_and_extraction() {
-        let mut reader: Box<BytesReader<dyn Read>> = Box::new(BytesReader::new(&b"abc"[..]));
+        let mut reader: Box<BytesReader<dyn Read, MinSpare>> = Box::new(
+            BytesReader::with_policy_and_capacity(MinSpare::new(3), 0, &b"abc"[..]),
+        );
         assert_eq!(reader.fill_buf().unwrap(), b"abc");
+        assert!(reader.capacity() >= 3);
         assert_eq!(reader.take_view(..1, None), b"a");
         assert_eq!(&reader.take_bytes(..1, None)[..], b"b");
         let mut dst = [0];
@@ -1356,27 +1545,12 @@ mod test {
     }
 
     #[test]
-    fn fill_buf_reads_only_when_empty_and_can_resume_after_repeated_eof() {
-        let mut reader = BytesReader::with_capacity(4, Cursor::new(b"abcdef".to_vec()));
-        assert_eq!(reader.fill_buf().unwrap(), b"abcd");
-        reader.consume(2);
-        assert_eq!(reader.fill_buf().unwrap(), b"cd");
-        assert_eq!(reader.get_ref().position(), 4);
-        reader.consume(2);
-        assert_eq!(reader.fill_buf().unwrap(), b"ef");
-        reader.consume(2);
-        for _ in 0..2 {
-            assert!(reader.fill_buf().unwrap().is_empty());
-        }
-        reader.get_mut().get_mut().extend_from_slice(b"\xff\0");
-        assert_eq!(reader.fill_buf().unwrap(), b"\xff\0");
-    }
-
-    #[test]
-    fn fill_buf_errors_do_not_expose_consumed_or_failed_input() {
+    fn fill_buf_retries_errors_and_resumes_after_repeated_eof() {
         let script = Script(VecDeque::from([
             Step::Data(b"old"),
             Step::Error(io::ErrorKind::Interrupted),
+            Step::Eof,
+            Step::Eof,
             Step::Data(b"ok"),
         ]));
         let mut reader = BytesReader::with_capacity(4, script);
@@ -1389,32 +1563,11 @@ mod test {
             io::ErrorKind::Interrupted
         );
         assert!(reader.buffer().is_empty());
+        for _ in 0..2 {
+            assert!(reader.fill_buf().unwrap().is_empty());
+        }
         assert_eq!(reader.fill_buf().unwrap(), b"ok");
         assert!(reader.get_ref().0.is_empty());
-    }
-
-    #[test]
-    fn fill_buf_allocates_on_demand_and_preserves_split_items() {
-        let input: Vec<u8> = (0..64).collect();
-        for capacity in [0, 4] {
-            let mut reader = BytesReader::with_capacity(capacity, &input[..]);
-            let first_len = reader.fill_buf().unwrap().len();
-            assert!(first_len > 0);
-            let owned = reader.take_bytes(..first_len, None);
-            let mut output = owned.to_vec();
-            loop {
-                let chunk = reader.fill_buf().unwrap();
-                if chunk.is_empty() {
-                    break;
-                }
-                output.extend_from_slice(chunk);
-                let consumed = chunk.len();
-                reader.consume(consumed);
-            }
-            assert_eq!(output, input);
-            drop(reader);
-            assert_eq!(&owned[..], &input[..first_len]);
-        }
     }
 
     #[cfg(feature = "nightly")]
@@ -1490,5 +1643,129 @@ mod test {
         reader
             .read_buf(BorrowedBuf::from(&mut empty[..]).unfilled())
             .unwrap();
+    }
+
+    // Return the result and number of allocation/reallocation calls during the
+    // operation on this thread. Calls must not be nested: each resets the
+    // counter.
+    pub(crate) fn allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        struct Stop;
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                TRACK.with(|track| track.set(false));
+            }
+        }
+
+        COUNT.with(|count| count.set(0));
+        TRACK.with(|track| track.set(true));
+        let stop = Stop;
+        let result = operation();
+        // Stop tracking even when an assertion inside operation unwinds.
+        drop(stop);
+        (result, COUNT.with(Cell::get))
+    }
+
+    // Count only on the calling thread so parallel tests do not affect each
+    // other.
+    thread_local! {
+        static TRACK: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static COUNT: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static FAIL_NEXT_ALLOCATION: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct Allocator;
+
+    // SAFETY: successful operations forward the caller's pointer/layout to
+    // System. An injected failure returns null without touching an existing
+    // allocation. The const thread-local Cells do not allocate.
+    unsafe impl GlobalAlloc for Allocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if TRACK.try_with(Cell::get).unwrap_or(false) {
+                COUNT.with(|n| n.set(n.get() + 1));
+            }
+            if FAIL_NEXT_ALLOCATION
+                .try_with(|fail| fail.replace(false))
+                .unwrap_or(false)
+            {
+                return std::ptr::null_mut();
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if TRACK.try_with(Cell::get).unwrap_or(false) {
+                COUNT.with(|n| n.set(n.get() + 1));
+            }
+            if FAIL_NEXT_ALLOCATION
+                .try_with(|fail| fail.replace(false))
+                .unwrap_or(false)
+            {
+                return std::ptr::null_mut();
+            }
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Allocator = Allocator;
+
+    fn source(data: &[u8], chunk: usize) -> Source<'_> {
+        Source {
+            data,
+            chunk,
+            calls: 0,
+            destination: 0,
+        }
+    }
+
+    struct Source<'a> {
+        data: &'a [u8],
+        chunk: usize,
+        calls: usize,
+        destination: usize,
+    }
+
+    impl Read for Source<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.destination = dst.as_ptr() as usize;
+            let len = dst.len().min(self.chunk);
+            self.data.read(&mut dst[..len])
+        }
+    }
+
+    enum Step {
+        Data(&'static [u8]),
+        Error(io::ErrorKind),
+        Panic,
+        Eof,
+    }
+
+    struct Script(VecDeque<Step>);
+    impl Read for Script {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front().unwrap_or(Step::Eof) {
+                Step::Data(mut data) => {
+                    let n = data.read(dst)?;
+                    if !data.is_empty() {
+                        self.0.push_front(Step::Data(data));
+                    }
+                    Ok(n)
+                }
+                Step::Error(kind) => {
+                    dst.fill(b'?');
+                    Err(kind.into())
+                }
+                Step::Panic => {
+                    dst.fill(b'!');
+                    panic!("source panic");
+                }
+                Step::Eof => Ok(0),
+            }
+        }
     }
 }

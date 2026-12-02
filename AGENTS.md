@@ -46,6 +46,22 @@ mod tests;
 - If a module has any non-test child modules, use a `module_name/` directory
   with a `mod.rs` file and files for its child modules.
 
+# Function and Test Organization
+
+- Order functions from callers to their helpers. Place a dedicated helper
+  immediately after the function that uses it; place a shared helper after
+  its related callers.
+- Apply this order within implementation blocks and test modules as well.
+  Keep test modules at the end of the file and preserve existing item scopes.
+- Unit tests should focus on the functions and types implemented in their
+  own file. Keep iterator behavior tests with the iterator implementation
+  and vtable dispatch tests with the vtable implementation.
+- Make each test's intent visible in its name, inputs, and assertions. Test one
+  behavior at a time, and use explicit expected results for concrete scenarios.
+- Keep the scenario and substantive assertions in the test itself. Limit shared
+  helpers to clearly defined setup, such as constructing a needle or allocating
+  guarded memory; do not hide unrelated scenarios behind a general callback.
+
 # Documentation Requirements
 
 - Apply these requirements throughout the project, not just to particular types
