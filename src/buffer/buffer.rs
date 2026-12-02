@@ -142,7 +142,6 @@ impl<'a> Buffer<'a> {
         // overflows, even though it does not allocate new byte storage.
         if self.inner.consumed != 0 {
             self.inner.buf.advance(self.inner.consumed);
-            self.inner.filled -= self.inner.consumed;
             self.inner.consumed = 0;
         }
 
@@ -152,7 +151,7 @@ impl<'a> Buffer<'a> {
         // SAFETY: removing the consumed prefix leaves 0..remaining initialized;
         // remaining <= buf.len(), so this only shortens the length. The counts
         // remain valid even if reservation subsequently panics or fails.
-        unsafe { self.inner.buf.set_len(self.inner.remaining()) };
+        unsafe { self.inner.buf.set_len(self.inner.remaining) };
     }
 }
 
