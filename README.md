@@ -11,8 +11,11 @@ then borrow a slice or take ownership of it as a `BytesMut`.
 
 Like [`std::io::BufReader`](https://doc.rust-lang.org/std/io/struct.BufReader.html),
 `BytesReader` implements `Read` and `BufRead`, and supports seeking when the
-source does. The crate works on stable Rust. The optional `nightly` feature
-uses `Read::read_buf` to fill the buffer.
+source does.
+
+The default build supports Rust 1.85 and later. The optional profiling features
+(`hotpath` and `hotpath-alloc`) require Rust 1.88 or later. On nightly Rust,
+the `nightly` feature uses `Read::read_buf` to fill the buffer.
 
 ## Reading example
 

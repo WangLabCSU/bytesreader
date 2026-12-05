@@ -192,9 +192,9 @@ dependencies = [
 
 [[package]]
 name = "leftover"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4554d317fa85dab55f81d9b505e694669adaae42f6755b8fad4e39ffd2eceff"
+checksum = "71323040674b6ba547047ba7fb186c213d9d5f459f5d60da0e24ba5a352acdae"
 dependencies = [
  "memchr",
 ]

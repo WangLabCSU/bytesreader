@@ -23,24 +23,34 @@ fn terminal_width() -> usize {
             return width;
         }
         #[cfg(unix)]
-        if io::stdout().is_terminal()
-            && let Ok(tty) = File::open("/dev/tty")
-            && let Ok(output) = Command::new("stty")
-                .arg("size")
-                .stdin(tty)
-                .stderr(Stdio::null())
-                .output()
-            && output.status.success()
-            && let Some(width) = String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .nth(1)
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|&width| width > 0)
-        {
+        if let Some(width) = tty_width() {
             return width;
         }
         80
     })
+}
+
+#[cfg(unix)]
+fn tty_width() -> Option<usize> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    let tty = File::open("/dev/tty").ok()?;
+    let output = Command::new("stty")
+        .arg("size")
+        .stdin(tty)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .nth(1)?
+        .parse::<usize>()
+        .ok()
+        .filter(|&width| width > 0)
 }
 
 // All benchmark labels and numbers are ASCII. Prefer whitespace and Rust

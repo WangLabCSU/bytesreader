@@ -3,6 +3,7 @@ name = "bytesreader"
 version = "0.0.4"
 authors = ["Yun Peng <pengyun.me@outlook.com>"]
 edition = "2024"
+rust-version = "1.85"
 description = "A growable buffered reader backed by the bytes crate"
 license = "MIT"
 readme = "README.md"
@@ -21,8 +22,8 @@ bytes = "1.12.*"
 hotpath = { version = "0.30.*", optional = true }
 
 [dev-dependencies]
-leftover = "0.0.2"
-memchr = "2.8"
+leftover = "0.0.3"
+memchr = "2.*"
 
 [profile.profiling]
 inherits = "release"

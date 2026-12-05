@@ -19,6 +19,12 @@ jobs:
     strategy:
       matrix:
         include:
+          - toolchain: "1.85.0"
+            configuration: default
+            features: ""
+          - toolchain: "1.88.0"
+            configuration: hotpath-alloc
+            features: --features hotpath-alloc
           - toolchain: stable
             configuration: default
             features: ""

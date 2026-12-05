@@ -20,9 +20,10 @@ use self::buffer::BytesBuf;
 use self::policy::{BufferPolicy, DefaultPolicy};
 
 // ESP-IDF has a smaller default to accommodate limited RAM.
-const DEFAULT_BUF_SIZE: usize = cfg_select! {
-    target_os = "espidf" => 1 << 9,
-    _ => 8 << 10,
+const DEFAULT_BUF_SIZE: usize = if cfg!(target_os = "espidf") {
+    1 << 9
+} else {
+    8 << 10
 };
 
 /// A growable buffered reader with borrowed and owned access to input.
@@ -370,19 +371,14 @@ impl<R: ?Sized + Seek, P> BytesReader<R, P> {
     /// ```
     #[inline]
     pub fn seek_relative(&mut self, offset: i64) -> io::Result<()> {
-        // consumed is the current position within this buffer; filled marks
-        // the end of its data. These correspond to BufReader's pos and filled.
-        let pos = self.buf.consumed() as u64;
         if offset < 0 {
             // Use unsigned_abs rather than -offset so i64::MIN cannot overflow.
             let back = offset.unsigned_abs();
-            if pos.checked_sub(back).is_some() {
+            if back <= self.buf.consumed() as u64 {
                 self.buf.unconsume(back as usize);
                 return Ok(());
             }
-        } else if let Some(new_pos) = pos.checked_add(offset as u64)
-            && new_pos <= self.buf.filled() as u64
-        {
+        } else if offset as u64 <= self.buf.remaining() as u64 {
             self.buf.consume(offset as usize);
             return Ok(());
         }
