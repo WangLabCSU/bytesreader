@@ -1,6 +1,6 @@
 [package]
 name = "bytesreader"
-version = "0.0.4"
+version = "0.0.5"
 authors = ["Yun Peng <pengyun.me@outlook.com>"]
 edition = "2024"
 rust-version = "1.85"
